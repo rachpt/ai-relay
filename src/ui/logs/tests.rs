@@ -5,6 +5,130 @@ fn utc_bound(input: &str, end: bool) -> Result<Option<u64>, String> {
 }
 
 #[test]
+fn exit_checks_log_edits_without_counting_filters_or_rounding_as_changes() {
+    let mut native = super::super::tests::NativeState::new();
+    let logs = &mut native.state.logs;
+    let saved = LoggingConfig {
+        max_file_bytes: 1536,
+        ..Default::default()
+    };
+    assert!(!logs.options_changed(&saved));
+    logs.populate_options(&saved);
+    logs.initialized = true;
+    logs.paused = true;
+    settings::set_text(logs.control(2207), "filter only");
+    assert!(!logs.options_changed(&saved));
+    settings::set_text(logs.control(2217), "");
+    assert!(logs.options_changed(&saved));
+    settings::set_text(logs.control(2217), "30");
+    assert!(logs.options_changed(&saved));
+    assert!(logs.check_options_for_save(&saved).is_err());
+    assert_eq!(settings::text(logs.control(2217)), "30");
+    logs.populate_options(&saved);
+    assert!(!logs.options_changed(&saved));
+    logs.applying_options = true;
+    assert!(logs.check_options_for_save(&saved).is_err());
+    logs.applying_options = false;
+    assert!(logs.check_options_for_save(&saved).is_ok());
+    logs.lock_options(true);
+    // SAFETY: Scalar queries on controls owned by this hidden test window.
+    unsafe {
+        assert_eq!(settings::is_enabled(logs.control(2217)), 0);
+        assert_eq!(settings::is_enabled(logs.control(2219)), 0);
+        assert_ne!(settings::is_enabled(logs.control(2207)), 0);
+    }
+    logs.lock_options(false);
+    // SAFETY: Same test-owned controls, now editable again.
+    assert_ne!(unsafe { settings::is_enabled(logs.control(2217)) }, 0);
+}
+
+fn acknowledge_log_draft(logs: &mut Logs) -> LoggingConfig {
+    let logging = logs.draft().unwrap();
+    crate::config::Config {
+        logging: logging.clone(),
+        ..Default::default()
+    }
+    .validate_for_save()
+    .unwrap();
+    logs.response(LogResponse::OptionsApplied {
+        logging,
+        persisted: false,
+    })
+    .unwrap()
+}
+
+#[test]
+fn file_limit_round_trips_exact_bytes_on_apply_discard_and_reapply() {
+    let mut native = super::super::tests::NativeState::new();
+    let logs = &mut native.state.logs;
+    logs.initialized = true;
+    let limit = logs.control(2215);
+    for (bytes, displayed) in [(1536, "0"), (1_572_864, "1"), (5 * MIB, "5")] {
+        let saved = LoggingConfig {
+            max_file_bytes: bytes,
+            ..Default::default()
+        };
+        logs.populate_options(&saved);
+        assert_eq!(settings::text(limit), displayed);
+        assert_eq!(logs.draft().unwrap(), saved);
+        assert!(!logs.options_changed(&saved));
+        assert!(logs.options_changed(&LoggingConfig {
+            max_file_bytes: bytes + 1,
+            ..saved.clone()
+        }));
+
+        settings::set_text(logs.control(2217), "30");
+        let applied = acknowledge_log_draft(logs);
+        assert_eq!(applied.retention_days, 30);
+        assert_eq!(applied.max_file_bytes, bytes);
+        assert!(logs.check_options_for_save(&applied).is_ok());
+
+        settings::set_text(limit, "2");
+        assert!(logs.check_options_for_save(&applied).is_err());
+        let temporary = acknowledge_log_draft(logs);
+        assert_eq!(temporary.max_file_bytes, 2 * MIB);
+        assert!(logs.check_options_for_save(&temporary).is_ok());
+
+        // 放弃草稿从已保存配置回填，不使用刚应用的临时策略。
+        logs.populate_options(&saved);
+        assert_eq!(settings::text(limit), displayed);
+        assert_eq!(acknowledge_log_draft(logs), saved);
+        assert!(!logs.options_changed(&saved));
+        assert!(logs.check_options_for_save(&saved).is_ok());
+    }
+}
+
+#[test]
+fn edited_file_limit_cannot_reuse_a_previous_sub_mib_value() {
+    let mut native = super::super::tests::NativeState::new();
+    let logs = &mut native.state.logs;
+    logs.initialized = true;
+    let saved = LoggingConfig {
+        max_file_bytes: 1536,
+        ..Default::default()
+    };
+    logs.populate_options(&saved);
+    let limit = logs.control(2215);
+    settings::set_text(limit, "00");
+    assert!(logs.options_changed(&saved));
+    settings::set_text(limit, "1");
+    let applied = acknowledge_log_draft(logs);
+    assert_eq!(applied.max_file_bytes, MIB);
+    for input in ["", "1.5", "-1", "4294967296", "0", "1025"] {
+        settings::set_text(limit, input);
+        assert!(logs.check_options_for_save(&applied).is_err(), "{input:?}");
+        // 语法由表单校验，数值范围仍由后台使用的配置校验检查。
+        if let Ok(logging) = logs.draft() {
+            let config = crate::config::Config {
+                logging,
+                ..Default::default()
+            };
+            assert!(config.validate_for_save().is_err(), "{input:?}");
+        }
+    }
+}
+
+#[test]
 fn live_cursor_and_filters_are_independent() {
     let entries = live_fixture();
     let text = debug_text(&entries);

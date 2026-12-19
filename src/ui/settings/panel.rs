@@ -1,7 +1,27 @@
 //! 设置页控件创建、分类布局与启用状态。
+use super::layout::{BUTTON_COLUMNS, FIELD_X, FIRST_ROW, FORM_WIDTH_DIP, NOTE_STYLE, ROW_STEP};
 use super::*;
 use crate::config::{Config, InjectionMode, SecretStorage, StorageMode};
 use windows_sys::Win32::{Foundation::HINSTANCE, Graphics::Gdi::HFONT};
+
+// All rows use document DIPs. The viewport applies its own header/scroll offset.
+const fn field_y(index: i32) -> i32 {
+    FIRST_ROW + index * ROW_STEP
+}
+
+struct FormLayout {
+    category: usize,
+    actions_y: i32,
+    // Unshifted document top and extra height in pixels. Only overflowing
+    // notes grow, so ordinary layouts keep their original DIP anchors.
+    growth: Vec<(i32, i32)>,
+}
+
+impl FormLayout {
+    fn extra_height(&self) -> i32 {
+        self.growth.iter().map(|&(_, extra)| extra).sum()
+    }
+}
 
 impl Settings {
     #[allow(clippy::too_many_arguments)]
@@ -53,13 +73,13 @@ impl Settings {
         Ok(control)
     }
     pub fn create(&mut self, hwnd: HWND, instance: HINSTANCE) -> Result<(), String> {
-        for (index, (caption, y)) in [
-            ("上游 URL", 120),
-            ("监听 IP", 162),
-            ("上游 Key", 204),
-            ("密钥注入模式", 246),
-            ("配置存储目录", 288),
-            ("密钥保存方式", 330),
+        for (index, (caption, group, row)) in [
+            ("上游 URL", 0, 0),
+            ("监听 IP", 0, 1),
+            ("上游 Key", 0, 2),
+            ("密钥注入模式", 0, 3),
+            ("配置存储目录", 4, 0),
+            ("密钥保存方式", 4, 1),
         ]
         .into_iter()
         .enumerate()
@@ -71,11 +91,20 @@ impl Settings {
                 caption,
                 0,
                 0,
-                (24, y + 4, 150, 28),
+                (24, field_y(row) + 4, 100, 24),
             )?;
+            self.groups.push((self.base_labels[index], group));
         }
         let edit = WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32;
-        self.url = self.control(hwnd, instance, "EDIT", "", edit, 0, (180, 120, 550, 30))?;
+        self.url = self.control(
+            hwnd,
+            instance,
+            "EDIT",
+            "",
+            edit,
+            0,
+            (FIELD_X, field_y(0), FORM_WIDTH_DIP, 30),
+        )?;
         self.ip = self.control(
             hwnd,
             instance,
@@ -83,10 +112,17 @@ impl Settings {
             "127.0.0.1",
             edit,
             0,
-            (180, 162, 360, 30),
+            (FIELD_X, field_y(1), 256, 30),
         )?;
-        let port_label =
-            self.control(hwnd, instance, "STATIC", "端口", 0, 0, (452, 166, 40, 24))?;
+        let port_label = self.control(
+            hwnd,
+            instance,
+            "STATIC",
+            "端口",
+            0,
+            0,
+            (400, field_y(1) + 4, 32, 24),
+        )?;
         self.port = self.control(
             hwnd,
             instance,
@@ -94,7 +130,7 @@ impl Settings {
             "8080",
             edit | ES_NUMBER as u32,
             0,
-            (500, 162, 108, 30),
+            (436, field_y(1), layout::PORT_WIDTH, 30),
         )?;
         let port_hint = self.control(
             hwnd,
@@ -103,7 +139,7 @@ impl Settings {
             numeric::PORT.hint,
             0,
             0,
-            (180, 192, 550, 20),
+            (508, field_y(1) + 4, FORM_WIDTH_DIP, 24),
         )?;
         let port = numeric::NumberControl {
             control: self.port,
@@ -120,7 +156,7 @@ impl Settings {
             "",
             edit | ES_PASSWORD as u32,
             0,
-            (180, 204, 550, 30),
+            (FIELD_X, field_y(2), FORM_WIDTH_DIP, 30),
         )?;
         self.key_visibility = self.control(
             hwnd,
@@ -129,7 +165,7 @@ impl Settings {
             "显示上游 Key(&K)",
             WS_TABSTOP | BS_PUSHBUTTON as u32,
             KEY_VISIBILITY,
-            (582, 204, 148, 30),
+            (564, field_y(2), 148, 30),
         )?;
         self.hide_secrets();
         self.injection = self.control(
@@ -139,8 +175,21 @@ impl Settings {
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
             0,
-            (180, 246, 550, 180),
+            (FIELD_X, field_y(3), 320, 180),
         )?;
+        self.groups.extend(
+            [
+                self.url,
+                self.ip,
+                port_label,
+                self.port,
+                port_hint,
+                self.key,
+                self.key_visibility,
+                self.injection,
+            ]
+            .map(|control| (control, 0)),
+        );
         self.storage = self.control(
             hwnd,
             instance,
@@ -148,7 +197,7 @@ impl Settings {
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
             STORAGE,
-            (180, 288, 550, 180),
+            (FIELD_X, field_y(0), 320, 180),
         )?;
         self.secrets = self.control(
             hwnd,
@@ -157,7 +206,7 @@ impl Settings {
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
             0,
-            (180, 330, 550, 180),
+            (FIELD_X, field_y(1), 440, 180),
         )?;
         for (control, items) in [
             (
@@ -196,23 +245,30 @@ impl Settings {
             "打开软件后自动启动代理（使用已保存配置）",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             AUTO_START,
-            (180, 370, 550, 28),
+            (24, field_y(2), FORM_WIDTH_DIP, 30),
         )?;
         self.directory = self.control(
             hwnd,
             instance,
             "STATIC",
             "数据目录：正在加载……",
+            NOTE_STYLE,
             0,
-            0,
-            (24, 406, 706, 70),
+            (24, field_y(3), FORM_WIDTH_DIP, 74),
         )?;
-        for (caption, id, x) in [
-            ("保存并应用", SAVE, 24),
-            ("启动已保存配置", START, 188),
-            ("停止代理", STOP, 400),
-            ("重新加载", LOAD, 564),
-        ] {
+        self.groups.extend(
+            [self.storage, self.secrets, self.auto_start, self.directory]
+                .map(|control| (control, 4)),
+        );
+        for ((caption, id), (x, w)) in [
+            ("保存并应用", SAVE),
+            ("启动已保存配置", START),
+            ("停止代理", STOP),
+            ("重新加载", LOAD),
+        ]
+        .into_iter()
+        .zip(BUTTON_COLUMNS)
+        {
             self.control(
                 hwnd,
                 instance,
@@ -220,30 +276,33 @@ impl Settings {
                 caption,
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
                 id,
-                (x, 486, if id == START { 196 } else { 148 }, 32),
+                (x, 0, w, layout::ACTION_HEIGHT),
             )?;
         }
-        self.control(
+        let theme_label = self.control(
             hwnd,
             instance,
             "STATIC",
             "外观主题",
             0,
             0,
-            (24, 550, 150, 28),
+            (24, FIRST_ROW + 4, 100, 24),
         )?;
         self.theme = choices::create(hwnd, THEME, &["◐ 跟随系统", "☀ 浅色", "☾ 深色"])?;
-        self.controls.push((self.theme, 180, 546, 550, 32));
+        self.controls
+            .push((self.theme, FIELD_X, FIRST_ROW, 456, 32));
         select(self.theme, 0);
-        self.control(
+        let theme_note = self.control(
             hwnd,
             instance,
             "STATIC",
             "主题立即预览；保存并应用后持久化。登录自启与配置导入导出位于“启动、存储与配置文件”分类。\n导出默认不含凭据；切换分类不会保存或丢失草稿。",
+            NOTE_STYLE,
             0,
-            0,
-            (24, 590, 706, 48),
+            (24, 140, FORM_WIDTH_DIP, 68),
         )?;
+        self.groups
+            .extend([(theme_label, 5), (self.theme, 5), (theme_note, 5)]);
         self.login = self.control(
             hwnd,
             instance,
@@ -251,27 +310,30 @@ impl Settings {
             "登录 Windows 后自动启动（当前用户，非系统服务）",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             LOGIN,
-            (24, 646, 540, 28),
+            (24, 296, 524, 30),
         )?;
         self.login_status = self.control(
             hwnd,
             instance,
             "STATIC",
             "系统实际自启状态：尚未查询（不会自动修改 Startup）",
+            NOTE_STYLE,
             0,
-            0,
-            (24, 680, 706, 28),
+            (24, 334, FORM_WIDTH_DIP, 44),
         )?;
-        for (caption, id, x, y, w) in [
-            ("查询实际状态", LOGIN_QUERY, 576, 646, 144),
-            ("回滚上次应用…", ROLLBACK, 24, 718, 164),
-            ("导出脱敏配置…", EXPORT, 200, 718, 164),
-            ("导入配置…", IMPORT, 376, 718, 164),
-            ("恢复备份…", RESTORE, 552, 718, 164),
-            ("放弃草稿", DISCARD, 24, 760, 164),
-            ("打开数据目录", 2038, 200, 760, 340),
+        self.groups
+            .extend([(self.login, 4), (self.login_status, 4)]);
+        for (caption, id, column, y) in [
+            ("查询实际状态", LOGIN_QUERY, 3, 296),
+            ("回滚上次应用…", ROLLBACK, 0, 386),
+            ("导出脱敏配置…", EXPORT, 1, 386),
+            ("导入配置…", IMPORT, 2, 386),
+            ("恢复备份…", RESTORE, 3, 386),
+            ("放弃草稿", DISCARD, 0, 386 + ROW_STEP),
+            ("打开数据目录", 2038, 1, 386 + ROW_STEP),
         ] {
-            self.control(
+            let (x, w) = BUTTON_COLUMNS[column];
+            let button = self.control(
                 hwnd,
                 instance,
                 "BUTTON",
@@ -280,6 +342,7 @@ impl Settings {
                 id,
                 (x, y, w, 30),
             )?;
+            self.groups.push((button, 4));
         }
         self.usage = self.control(
             hwnd,
@@ -326,58 +389,83 @@ impl Settings {
             ShowWindow(self.usage, if visible { SW_SHOW } else { SW_HIDE });
         }
     }
-    pub(super) fn actions_y(&self) -> i32 {
-        self.actions_y_for_width(self.layout_width.get())
-    }
-    fn actions_y_for_width(&self, width_dip: i32) -> i32 {
+    fn measure_form(&self, dpi: u32, width: i32, width_dip: i32) -> FormLayout {
         let category = selected(self.category);
+        let mut form = FormLayout {
+            category,
+            actions_y: FIRST_ROW,
+            growth: Vec::new(),
+        };
         if category == 3 {
-            return layout::network_actions_y(width_dip);
+            form.actions_y = layout::network_actions_y(width_dip);
+            return form;
         }
-        self.controls
-            .iter()
-            .filter(|(control, ..)| {
-                self.groups
-                    .iter()
-                    .any(|(handle, group)| handle == control && *group == category)
-            })
+        for &row in &self.controls {
+            if !self.groups.contains(&(row.0, category)) {
+                continue;
+            }
+            let (x, y, w, h) = self.form_row(width_dip, row);
+            // Only the full-width multiline STATICs can expand. Never measure
+            // the contents of edits, the shared session editor or hidden groups.
+            if x == 24 && w == FORM_WIDTH_DIP && h > layout::ACTION_HEIGHT {
+                let extra = layout::note_height(row.0, width) - scale(h, dpi);
+                if extra > 0 {
+                    form.growth.push((scale(y, dpi), extra));
+                }
+            }
             // Combo rows reserve dropdown space, not the closed control's height.
-            .map(|&(_, _, y, _, h)| y + if h == 180 { 30 } else { h })
-            .max()
-            .unwrap_or(142)
-            + 24
+            form.actions_y = form.actions_y.max(y + if h == 180 { 30 } else { h });
+        }
+        form.actions_y += layout::ACTION_GAP;
+        form
     }
     pub(in crate::ui) fn document_bottom(&self, dpi: u32, content_width: i32) -> i32 {
-        let width = layout::logical_width(content_width, dpi);
-        scale(
-            self.actions_y_for_width(width) - 48 + if width < 688 { 76 } else { 32 },
-            dpi,
-        )
+        let (width, width_dip) = layout::form_width(content_width, dpi);
+        let form = self.measure_form(dpi, width, width_dip);
+        let mut last_y = form.actions_y;
+        if width_dip < FORM_WIDTH_DIP {
+            last_y += layout::WRAPPED_ACTION_STEP;
+        }
+        scale(last_y, dpi) + scale(layout::ACTION_HEIGHT, dpi) + form.extra_height()
     }
 
-    pub fn layout(&self, dpi: u32, width: i32, height: i32) {
-        self.layout_width.set(layout::logical_width(width, dpi));
-        let actions_y = self.actions_y();
+    pub fn layout(&self, dpi: u32, content_width: i32, height: i32) {
+        let (width, width_dip) = layout::form_width(content_width, dpi);
+        let form = self.measure_form(dpi, width, width_dip);
+        self.layout_width.set(width_dip);
+        let extra_height = form.extra_height();
         let mut moves = MoveBatch::with_capacity(self.controls.len());
-        for &(control, x, y, w, h) in &self.controls {
+        for &row in &self.controls {
+            let control = row.0;
             if control == self.usage {
+                // The statistics session editor shares our HWND list, not the form cap.
                 moves.add(
                     control,
                     scale(24, dpi),
                     scale(110, dpi),
-                    width,
+                    content_width,
                     (viewport::content_bottom(dpi, height) - scale(110, dpi)).max(scale(120, dpi)),
                 );
                 continue;
             }
-            let (x, y, w, h) = self.row_geometry(dpi, width, (control, x, y, w, h));
             // SAFETY: Owned live child; querying its ID neither dispatches nor mutates state.
             let id = unsafe { GetDlgCtrlID(control) as u32 };
-            if let Some((x, y, w, h)) = self.action_geometry(dpi, width, id, actions_y) {
-                moves.add(control, x, y, w, h);
-            } else {
-                moves.add(control, x, y, w, h);
+            if let Some((x, y, w, h)) = self.action_geometry(dpi, width, id, form.actions_y) {
+                moves.add(control, x, y + extra_height, w, h);
+                continue;
             }
+            let (x, top, w, mut h) = self.row_geometry(dpi, width, row);
+            let mut y = top;
+            if !form.growth.is_empty() && self.groups.contains(&(control, form.category)) {
+                for &(start, extra) in &form.growth {
+                    if top == start {
+                        h += extra;
+                    } else if top > start {
+                        y += extra;
+                    }
+                }
+            }
+            moves.add(control, x, y, w, h);
         }
         moves.commit();
     }
@@ -390,7 +478,11 @@ impl Settings {
         }
     }
     pub(super) fn enable(&self) {
-        if self.busy || self.action_busy || self.file_task.is_some() || self.config.is_none() {
+        if self.busy
+            || self.pending_action.is_some()
+            || self.file_task.is_some()
+            || !self.has_config()
+        {
             self.hide_secrets();
         }
         for &(control, ..) in &self.controls {
@@ -398,20 +490,21 @@ impl Settings {
             unsafe {
                 let id = GetDlgCtrlID(control) as u32;
                 let enabled = id == USAGE
-                    || (id == THEME && !self.busy && self.config.is_some())
                     || (!self.busy
-                        && !self.action_busy
+                        && self.pending_action.is_none()
                         && self.file_task.is_none()
                         && match id {
                             STOP => self.running,
-                            START => self.config.is_some() && !self.running,
-                            LOAD | RESTORE => !self.running && !self.action_busy,
-                            LOGIN | LOGIN_QUERY | EXPORT | IMPORT | ROLLBACK => {
-                                !self.action_busy && self.file_task.is_none()
-                            }
-                            2038 => self.locked,
+                            START => self.has_config() && !self.running,
+                            LOAD => !self.running,
+                            // 配置损坏时仍需切到“启动存储”选择备份，不能先要求成功加载。
+                            CATEGORY => self.has_config() || self.scope.is_some(),
+                            RESTORE => !self.running && self.scope.is_some(),
+                            LOGIN_QUERY => self.scope.is_some(),
+                            FORGET_LAN => self.lan_remembered && self.scope.is_some(),
+                            2038 => self.data_directory_available(),
                             LOG_SETTINGS => true,
-                            _ => self.config.is_some(),
+                            _ => self.has_config(),
                         });
                 EnableWindow(control, i32::from(enabled));
             }
@@ -424,6 +517,7 @@ impl Settings {
     }
     pub(super) fn populate(&mut self, config: Config) {
         self.hide_secrets();
+        self.applied_logging = None;
         select(
             self.theme,
             match config.ui.theme {
@@ -485,26 +579,9 @@ impl Settings {
             }
         }
         self.config = Some(config);
+        self.invalidated = false;
     }
     pub fn create_categories(&mut self, hwnd: HWND, instance: HINSTANCE) -> Result<(), String> {
-        // Keep original controls and IDs; only visibility and positions change.
-        for &(control, _, y, _, _) in &self.controls {
-            if control == self.usage {
-                continue;
-            }
-            let category = if y <= 284 {
-                Some(0)
-            } else if (288..=476).contains(&y) || y >= 646 {
-                Some(4)
-            } else if (546..=638).contains(&y) {
-                Some(5)
-            } else {
-                None
-            };
-            if let Some(category) = category {
-                self.groups.push((control, category));
-            }
-        }
         self.category = choices::create(
             hwnd,
             CATEGORY,
@@ -517,41 +594,9 @@ impl Settings {
                 "外观日志",
             ],
         )?;
-        self.controls.push((self.category, 24, 108, 706, 34));
+        self.controls
+            .push((self.category, 24, 56, FORM_WIDTH_DIP, 32));
         select(self.category, 0);
-        for row in &mut self.controls {
-            if row.0 == self.category || row.0 == self.usage {
-                continue;
-            }
-            if self
-                .groups
-                .iter()
-                .any(|(h, group)| *h == row.0 && *group == 0)
-            {
-                row.2 += if row.2 >= 204 { 56 } else { 40 };
-            }
-            if self
-                .groups
-                .iter()
-                .any(|(h, group)| *h == row.0 && *group == 4)
-            {
-                row.2 = match row.2 {
-                    288..=476 => row.2 - 128,
-                    646 => 360,
-                    680 => 398,
-                    718 => 436,
-                    760 => 556,
-                    other => other,
-                };
-            }
-            if self
-                .groups
-                .iter()
-                .any(|(h, group)| *h == row.0 && *group == 5)
-            {
-                row.2 -= 380;
-            }
-        }
         for (group, fields) in [
             (
                 1,
@@ -599,7 +644,11 @@ impl Settings {
             for (index, (caption, section, field, checkbox)) in fields.into_iter().enumerate() {
                 let number = numeric::find(section, field);
                 let caption = number.map_or(caption, |spec| spec.caption);
-                let y = 160 + index as i32 * if number.is_some() { 88 } else { 52 };
+                let y = if number.is_some() {
+                    FIRST_ROW + index as i32 * layout::NETWORK_ROW_DIP
+                } else {
+                    field_y(index as i32)
+                };
                 let label = if checkbox {
                     null_mut()
                 } else {
@@ -610,7 +659,7 @@ impl Settings {
                         caption,
                         0,
                         0,
-                        (24, y + 4, 244, 32),
+                        (24, y + 4, 212, 24),
                     )?
                 };
                 let control = self.control(
@@ -636,7 +685,18 @@ impl Settings {
                                 }
                         },
                     2040 + self.fields.len() as u32,
-                    (280, y, 380, 30),
+                    if checkbox {
+                        (24, y, FORM_WIDTH_DIP, 30)
+                    } else if number.is_some() {
+                        (24, y + 24, 148, 30)
+                    } else {
+                        let cap = if field == "connect_allowed_ports" {
+                            220
+                        } else {
+                            FORM_WIDTH_DIP
+                        };
+                        (248, y, cap, 30)
+                    },
                 )?;
                 self.groups.push((control, group));
                 if !label.is_null() {
@@ -651,7 +711,12 @@ impl Settings {
                         spec.hint,
                         0,
                         0,
-                        (24, y + 62, 400, 22),
+                        (
+                            24,
+                            y + layout::NETWORK_HINT_Y,
+                            400,
+                            layout::NETWORK_HINT_HEIGHT,
+                        ),
                     )?;
                     self.groups.push((hint, group));
                     let number = numeric::NumberControl {
@@ -670,25 +735,47 @@ impl Settings {
         for (group, caption) in [
             (
                 1,
-                "空白名单不额外限制来源；回环免白名单但不免客户端认证。令牌独立于上游 Key，使用 Proxy-Authorization: Bearer，验证后不转发。",
+                "空白名单不限制来源；回环免白名单但不免客户端认证。\n令牌独立于上游 Key，使用 Proxy-Authorization: Bearer，验证后移除。",
             ),
             (
                 2,
                 "正向代理与 CONNECT 默认关闭。关闭改写时不向非可信目标注入上游 Key；CONNECT 不解密 TLS、不注入 Key。CORS 请限制 Origin，不能同时使用 * 和凭据许可。",
             ),
         ] {
-            let y = if group == 1 { 324 } else { 548 };
-            let note = self.control(hwnd, instance, "STATIC", caption, 0, 0, (24, y, 706, 84))?;
+            let (y, height) = if group == 1 {
+                (field_y(3), 48)
+            } else {
+                (field_y(7), 68)
+            };
+            let note = self.control(
+                hwnd,
+                instance,
+                "STATIC",
+                caption,
+                NOTE_STYLE,
+                0,
+                (24, y, FORM_WIDTH_DIP, height),
+            )?;
             self.groups.push((note, group));
         }
+        let forget_lan = self.control(
+            hwnd,
+            instance,
+            "BUTTON",
+            "恢复非回环监听风险提示",
+            WS_TABSTOP,
+            FORGET_LAN,
+            (24, field_y(3) + 48 + 8, 220, 32),
+        )?;
+        self.groups.push((forget_lan, 1));
         let note = self.control(
             hwnd,
             instance,
             "STATIC",
             "窗口选项通过“保存并应用”生效；记忆位置只在实际数据目录加载后写入。取消“关闭到托盘”后，关闭窗口会停止代理并退出。日志完整设置使用下方入口。",
+            NOTE_STYLE,
             0,
-            0,
-            (24, 398, 706, 84),
+            (24, 294, FORM_WIDTH_DIP, 68),
         )?;
         let shortcut = self.control(
             hwnd,
@@ -697,7 +784,7 @@ impl Settings {
             "打开日志设置",
             WS_TABSTOP,
             LOG_SETTINGS,
-            (24, 496, 220, 32),
+            (24, 370, 220, 32),
         )?;
         self.groups.extend([(note, 5), (shortcut, 5)]);
         for (id, caption, field, y) in [
@@ -705,13 +792,13 @@ impl Settings {
                 2063,
                 "关闭窗口时隐藏到托盘（不停止代理）",
                 "close_to_tray",
-                286,
+                216,
             ),
             (
                 2064,
                 "记忆窗口位置、尺寸与最大化状态",
                 "remember_window_geometry",
-                332,
+                254,
             ),
         ] {
             let control = self.control(
@@ -721,7 +808,7 @@ impl Settings {
                 caption,
                 WS_TABSTOP | BS_AUTOCHECKBOX as u32,
                 id,
-                (24, y, 706, 32),
+                (24, y, FORM_WIDTH_DIP, 32),
             )?;
             self.groups.push((control, 5));
             self.fields.push((control, "ui", field));

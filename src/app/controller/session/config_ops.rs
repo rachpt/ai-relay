@@ -5,10 +5,11 @@ use crate::{
 };
 
 use super::super::{
+    history::history_options,
     types::{AutostartResponse, Command, ConfigResponse},
     util::config_error,
 };
-use super::Session;
+use super::{SaveError, Session};
 
 impl Session {
     pub(crate) fn autostart_command(
@@ -58,6 +59,21 @@ impl Session {
         })
     }
 
+    // 历史服务可能已应用新策略，但配置写入失败。两处都能核实时才免除清理确认。
+    fn restore_history_change(&self, source: &config::Config) -> Option<config::HistoryConfig> {
+        let saved_matches = self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.history == source.history);
+        let active_matches = self.history.as_ref().is_some_and(|owner| {
+            self.selection
+                .as_ref()
+                .is_some_and(|s| s.directory == owner.directory)
+                && owner.options == Some(history_options(&source.history))
+        });
+        (!(saved_matches && active_matches)).then(|| source.history.clone())
+    }
+
     pub(crate) fn config_command(&mut self, command: Command) -> Result<ConfigResponse, String> {
         match command {
             Command::ConfigExport => {
@@ -93,8 +109,13 @@ impl Session {
                 {
                     return Err("导入不得变更系统自启；请单独显式操作登录自启。".into());
                 }
-                self.save(&imported, plaintext_confirmed)?;
-                Ok(ConfigResponse::Imported)
+                match self.save_checked(&imported, plaintext_confirmed) {
+                    Ok(()) => Ok(ConfigResponse::Imported),
+                    Err(SaveError::NotCommitted(error)) => Err(error),
+                    Err(SaveError::Committed(error)) => Ok(ConfigResponse::CommittedWarning(
+                        format!("配置已导入，代理未启动：{error}"),
+                    )),
+                }
             }
             Command::ConfigRestorePreview { backup } => {
                 self.pending_restore = None;
@@ -116,20 +137,31 @@ impl Session {
                 {
                     return Err("恢复不能隐式迁移存储模式；未写入。".into());
                 }
+                let history_change = self.restore_history_change(&source);
                 self.pending_restore = Some((backup.clone(), baseline, source));
-                Ok(ConfigResponse::RestorePreview { backup, target })
+                Ok(ConfigResponse::RestorePreview {
+                    backup,
+                    target,
+                    history_change,
+                })
             }
-            Command::ConfigRestoreConfirm { confirmed } => {
+            Command::ConfigRestoreConfirm {
+                confirmed,
+                confirmed_history,
+            } => {
+                let (backup, baseline, source) = self
+                    .pending_restore
+                    .take()
+                    .ok_or("没有待确认的恢复预览。")?;
                 if !confirmed {
                     return Err("恢复必须先预览源与目标并明确确认；未写入。".into());
                 }
                 if self.handle.is_some() {
                     return Err("请先停止代理再恢复。".into());
                 }
-                let (backup, baseline, source) = self
-                    .pending_restore
-                    .take()
-                    .ok_or("没有待确认的恢复预览。")?;
+                if self.restore_history_change(&source) != confirmed_history {
+                    return Err("备份中的历史保留策略须单独确认；未恢复或清理。".into());
+                }
                 let target = self
                     .selection
                     .as_ref()
@@ -138,16 +170,28 @@ impl Session {
                 let retained =
                     config::restore_backup_checked(&target, &backup, baseline.as_ref(), &source)
                         .map_err(|e| config_error(&e))?;
-                self.saved = Some(source.clone());
-                self.baseline = Some(source);
+                let consent = self.commit_config(&source);
                 self.valid = true;
                 self.locked = true;
                 if let Some(selection) = self.selection.as_mut() {
                     selection.needs_initialization = false;
                 }
-                self.sync_history_policy()
-                    .map_err(|error| format!("配置已恢复，但历史策略同步失败：{error}"))?;
-                Ok(ConfigResponse::Restored { retained })
+                let history = self
+                    .sync_history_policy()
+                    .map_err(|error| format!("历史策略同步失败：{error}"));
+                let warnings: Vec<_> = [consent, history]
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .collect();
+                if warnings.is_empty() {
+                    Ok(ConfigResponse::Restored { retained })
+                } else {
+                    Ok(ConfigResponse::CommittedWarning(format!(
+                        "备份已恢复，代理未启动。{} 保留副本：{}",
+                        warnings.join("；"),
+                        retained.map_or_else(|| "无".into(), |p| p.display().to_string())
+                    )))
+                }
             }
             Command::ConfigMigrationPreview { mode } => {
                 self.pending_migration = None;
@@ -241,6 +285,7 @@ impl Session {
                     needs_initialization: false,
                 });
                 self.saved = Some(plan.config.clone());
+                self.lan_remembered = false;
                 self.baseline = Some(plan.config.clone());
                 self.locked = true;
                 self.valid = true;

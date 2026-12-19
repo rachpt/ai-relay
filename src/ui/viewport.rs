@@ -7,7 +7,7 @@ const TOP: i32 = 44;
 const FOOTER: i32 = super::status_bar::HEIGHT;
 pub(super) const BOTTOM_PADDING: i32 = 16;
 const ID: usize = 2400;
-const REVEAL: u32 = WM_APP + 80;
+pub(super) const REVEAL: u32 = WM_APP + 80;
 type Proc = Option<unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM, usize, usize) -> LRESULT>;
 #[link(name = "comctl32")]
 unsafe extern "system" {
@@ -149,6 +149,35 @@ impl Viewport {
         }
         Ok(())
     }
+    /// Capture before resizing. Don't undo a manual scroll that clipped the focus.
+    pub fn visible_focus(&self) -> Option<HWND> {
+        // SAFETY: Owner-thread queries only. Compare both rectangles in screen
+        // coordinates, excluding the viewport's non-client scrollbar.
+        unsafe {
+            let child = GetFocus();
+            let mut rect = RECT::default();
+            let mut client = RECT::default();
+            let mut origin = POINT::default();
+            if self.handle.is_null()
+                || child.is_null()
+                || GetAncestor(child, GA_PARENT) != self.handle
+                || IsWindowVisible(child) == 0
+                || GetWindowRect(child, &mut rect) == 0
+                || GetClientRect(self.handle, &mut client) == 0
+                || ClientToScreen(self.handle, &mut origin) == 0
+            {
+                return None;
+            }
+            (rect.left < rect.right
+                && rect.top < rect.bottom
+                && rect.left >= origin.x
+                && rect.top >= origin.y
+                && rect.right <= origin.x + client.right
+                && rect.bottom <= origin.y + client.bottom)
+                .then_some(child)
+        }
+    }
+
     pub fn layout(&self, dpi: u32, width: i32, height: i32, active: usize) -> (i32, i32) {
         // SAFETY: owner-thread live host; subclass retrieves dimensions on SIZE.
         unsafe {

@@ -76,7 +76,7 @@ impl Tabs {
                     0,
                     wide("BUTTON").as_ptr(),
                     wide(title).as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_DISABLED,
                     0,
                     0,
                     0,
@@ -98,10 +98,16 @@ impl Tabs {
         unsafe { SendMessageW(self.handle, TCM_GETCURSEL, 0, 0).clamp(0, 3) as usize }
     }
     pub fn select(&mut self, index: usize) {
+        let previous = self.active;
         self.active = index.min(3);
-        // SAFETY: Live native Tab; setting selection does not emit TCN_SELCHANGE.
+        // SAFETY: TCN_SELCHANGE already updated the native selection. Only a
+        // programmatic switch needs SETCURSEL; both paths repaint the indicator.
         unsafe {
-            SendMessageW(self.handle, TCM_SETCURSEL, self.active, 0);
+            if SendMessageW(self.handle, TCM_GETCURSEL, 0, 0) != self.active as isize {
+                SendMessageW(self.handle, TCM_SETCURSEL, self.active, 0);
+            } else if previous != self.active {
+                InvalidateRect(self.handle, null(), 0);
+            }
         }
     }
     pub fn set_font(&self, font: windows_sys::Win32::Graphics::Gdi::HFONT) {
@@ -127,7 +133,7 @@ impl Tabs {
                 0,
                 (width - left - scale(24, dpi)).max(1),
                 scale(44, dpi),
-                1,
+                0,
             );
         }
     }
@@ -140,7 +146,7 @@ impl Tabs {
                 scale(220, dpi),
                 ((width - scale(48, dpi)) * 140 / 696).max(1),
                 scale(36, dpi),
-                1,
+                0,
             );
             MoveWindow(
                 self.stop,
@@ -148,7 +154,7 @@ impl Tabs {
                 scale(220, dpi),
                 ((width - scale(48, dpi)) * 112 / 696).max(1),
                 scale(36, dpi),
-                1,
+                0,
             );
         }
     }
@@ -507,13 +513,13 @@ unsafe fn fill_round(dc: HDC, rect: RECT, color: u32, diameter: i32) {
     }
 }
 
-unsafe fn draw(dc: HDC, data: &Presentation, snapshot: Snapshot) {
+unsafe fn draw(dc: HDC, data: &Presentation, snapshot: &Snapshot) -> bool {
     // SAFETY: All HWND queries finished before drawing; these are only GDI calls.
     // No State pointer is retained. The guard restores all caller DC state, even
     // for print DCs with nondefault colors, mapping, clip, font, brush or pen.
     unsafe {
         let Some(_saved) = SavedDc::new(dc) else {
-            return;
+            return false;
         };
         let p = snapshot.appearance.palette;
         let dpi = snapshot.appearance.dpi;
@@ -527,7 +533,9 @@ unsafe fn draw(dc: HDC, data: &Presentation, snapshot: Snapshot) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetDCBrushColor(dc, p.background);
-        FillRect(dc, &snapshot.bounds, GetStockObject(DC_BRUSH));
+        if FillRect(dc, &snapshot.bounds, GetStockObject(DC_BRUSH)) == 0 {
+            return false;
+        }
         SelectObject(
             dc,
             if snapshot.font.is_null() {
@@ -624,6 +632,22 @@ unsafe fn draw(dc: HDC, data: &Presentation, snapshot: Snapshot) {
                 DrawFocusRect(dc, &focus);
             }
         }
+        true
+    }
+}
+
+unsafe fn present(dc: HDC, data: &Presentation, snapshot: &Snapshot) {
+    // SAFETY: GetClientRect gives a zero-origin client. The target's BeginPaint
+    // clip still applies to the final copy; never copy an unpainted bitmap.
+    unsafe {
+        let bounds = snapshot.bounds;
+        if let Some(frame) = frame::Frame::new(dc, bounds.right, bounds.bottom)
+            && draw(frame.dc, data, snapshot)
+            && frame.present(dc, 0, 0)
+        {
+            return;
+        }
+        draw(dc, data, snapshot);
     }
 }
 
@@ -682,7 +706,12 @@ unsafe extern "system" fn tab_proc(
                 if !dc.is_null()
                     && let Some(snapshot) = snapshot(hwnd, &data)
                 {
-                    draw(dc, &data, snapshot);
+                    if message == WM_PAINT {
+                        present(dc, &data, &snapshot);
+                    } else {
+                        // A printer may have its own mapping mode and resolution.
+                        draw(dc, &data, &snapshot);
+                    }
                 }
                 if message == WM_PAINT {
                     EndPaint(hwnd, &paint);
@@ -690,16 +719,9 @@ unsafe extern "system" fn tab_proc(
                 return 0;
             }
             if message == WM_ERASEBKGND {
-                if let Some(appearance) = data.appearance.get()
-                    && let Some(_saved) = SavedDc::new(w as HDC)
-                {
-                    let mut bounds = RECT::default();
-                    GetClientRect(hwnd, &mut bounds);
-                    SetDCBrushColor(w as HDC, appearance.palette.background);
-                    FillRect(w as HDC, &bounds, GetStockObject(DC_BRUSH));
-                    return 1;
-                }
-                return 0;
+                // The themed frame is opaque. Keep the previous tab visible until
+                // its replacement is complete, including during native selection.
+                return 1;
             }
         }
         // Native input is dispatched exactly once, before passive presentation

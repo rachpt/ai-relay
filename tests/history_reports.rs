@@ -296,6 +296,88 @@ fn month_requested_model_protocol_and_unknown_coverage_agree() {
     }
 }
 #[test]
+fn non_text_report_still_counts_as_database_failure() {
+    let temp = Temp::new();
+    let service = HistoryService::start(&temp.0).unwrap();
+    let handle = service.handle();
+    put(&service, record(&handle, now_ms()));
+    let db = rusqlite::Connection::open(temp.0.join("history.sqlite3")).unwrap();
+    db.execute("UPDATE records SET report=CAST(report AS BLOB)", [])
+        .unwrap();
+    let before = handle.counters().db_failures;
+    assert!(matches!(
+        service.query(Query::default()),
+        Err(Error::Database(_))
+    ));
+    assert_eq!(handle.counters().db_failures, before + 1);
+}
+
+#[test]
+fn failed_report_decode_cannot_contaminate_subsequent_group_and_token_sorts() {
+    let t = Temp::new();
+    let s = HistoryService::start(&t.0).unwrap();
+    let h = s.handle();
+    let time = now_ms();
+    for (i, name) in ["one", "two", "one"].into_iter().enumerate() {
+        let mut r = record(&h, time + i as i64);
+        r.report.model = Some(name.into());
+        r.report.usage.total_tokens = Some(i as u64 + 1);
+        r.report.provider_error = i == 2;
+        put(&s, r);
+    }
+    let db = rusqlite::Connection::open(t.0.join("history.sqlite3")).unwrap();
+    let last = time + 2;
+    let original: String = db
+        .query_row(
+            "SELECT report FROM records WHERE started_ms=?",
+            [last],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let query = Query {
+        detail_sort: DetailSort::TokensDesc(TokenField::Total),
+        group_sort: GroupSort::TokensDesc(TokenField::Total),
+        group_by: vec![GroupBy::Model],
+        ..Query::default()
+    };
+    for invalid in [
+        original.replace("\"tokens\":[null,", "\"tokens\":[-1,"),
+        original.replace("\"tokens\":[", "\"tokens\":[0,"),
+        original.replace("\"provider_error\":true", "\"provider_error\":1"),
+        "[[null,null,null,null,null,null,null],\"chat\",\"json\",false,false,false,false,false]"
+            .into(),
+    ] {
+        assert_ne!(invalid, original);
+        db.execute(
+            "UPDATE records SET report=? WHERE started_ms=?",
+            rusqlite::params![invalid, last],
+        )
+        .unwrap();
+        assert!(matches!(s.query(query.clone()), Err(Error::Invalid(_))));
+        db.execute(
+            "UPDATE records SET report=? WHERE started_ms=?",
+            rusqlite::params![original, last],
+        )
+        .unwrap();
+        let report = s.query(query.clone()).unwrap();
+        assert_eq!(report.summary.requests, 3);
+        assert_eq!(report.details[0].started_ms, last);
+        assert_eq!(report.groups.len(), 2);
+        assert_eq!(report.groups[0].summary.tokens.total_tokens, Some(4));
+        assert_eq!(report.groups[0].summary.provider_errors, 1);
+        let filtered = s
+            .query(Query {
+                model: Some(Model::new("two").unwrap()),
+                ..query.clone()
+            })
+            .unwrap();
+        assert_eq!(filtered.groups.len(), 1);
+        assert_eq!(filtered.details.len(), 1);
+        assert_eq!(filtered.summary.tokens.total_tokens, Some(2));
+    }
+}
+
+#[test]
 fn detail_and_group_sorting_preserve_u64_unknown_and_stable_paging() {
     let t = Temp::new();
     let s = HistoryService::start(&t.0).unwrap();

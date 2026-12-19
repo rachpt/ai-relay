@@ -18,10 +18,10 @@ use super::super::{
 use super::{
     logging::log_view,
     results::{ResultQueue, publish, publish_log},
-    session::{Session, start, start_authorized, stop},
+    session::{SaveError, Session, start, start_authorized, stop},
     types::{
-        AutostartResponse, Command, ConfigResponse, Event, HistoryResponse, LogResponse,
-        LogViewSnapshot, OverviewSnapshot, WindowResponse,
+        AutostartResponse, Command, ConfigResponse, Event, EventKind, HistoryResponse, LanAction,
+        LogResponse, LogViewSnapshot, OverviewSnapshot, WindowResponse,
     },
     util::{open_directory, overview_snapshot, same_directory},
 };
@@ -51,6 +51,7 @@ pub(crate) fn worker(
         valid: false,
         baseline: None,
         saved: None,
+        lan_remembered: false,
         rollback: None,
         pending_import: None,
         pending_restore: None,
@@ -81,7 +82,11 @@ pub(crate) fn worker(
         Err(_) => {
             publish(
                 &events,
-                session.event("后台网络运行时初始化失败，请重启程序。".into(), None),
+                session.event(
+                    EventKind::Operation,
+                    "后台网络运行时初始化失败，请重启程序。".into(),
+                    None,
+                ),
                 &exit,
             );
             return;
@@ -137,6 +142,10 @@ pub(crate) fn worker(
         }
     });
     let mut next = Some(Command::Load);
+    let mut initial_start = matches!(
+        options.command,
+        super::super::Command::Start | super::super::Command::Restart
+    );
     let mut ipc_stop = None;
     loop {
         if exit.load(Ordering::Acquire) {
@@ -220,13 +229,29 @@ pub(crate) fn worker(
             continue;
         }
         if let Command::HistoryConfigure {
+            directory,
             retention_days,
             max_records,
             confirmed,
         } = command
         {
-            let response = session.configure_history(retention_days, max_records, confirmed);
+            // 仅在回执中校验目录太晚：configure 可能已经删除了新目录的历史。
+            let response = if session
+                .selection
+                .as_ref()
+                .is_some_and(|s| s.directory == directory)
+            {
+                session.configure_history(retention_days, max_records, confirmed)
+            } else {
+                Err("确认后数据目录已改变，未应用历史策略或清理记录。".into())
+            };
             let message = match &response {
+                Ok(HistoryResponse::PolicyChanged {
+                    backup_warning: Some(warning),
+                    ..
+                }) => {
+                    format!("历史策略已生效，备份未完成：{warning}")
+                }
                 Ok(_) => {
                     "历史策略独立保存并应用；网络配置与界面草稿未重新加载，代理未停止。".to_string()
                 }
@@ -241,7 +266,11 @@ pub(crate) fn worker(
                     message,
                 }
             }));
-            publish(&events, session.event(message, None), &exit);
+            publish(
+                &events,
+                session.event(EventKind::HistoryPolicy, message, None),
+                &exit,
+            );
             continue;
         }
         if matches!(
@@ -278,7 +307,19 @@ pub(crate) fn worker(
             }
             continue;
         }
+        let kind = if command.locks_settings() {
+            EventKind::Settings
+        } else {
+            EventKind::Operation
+        };
         let mut loaded = None;
+        let mut apply = |session: &mut Session, config: &config::Config, confirmed, consent| {
+            let result = session.save_and_apply(&runtime, &exit, config, confirmed, consent);
+            if !matches!(result, Err(SaveError::NotCommitted(_))) {
+                loaded = session.saved.clone();
+            }
+            result.map_err(SaveError::into_message)
+        };
         let result = match command {
             Command::OpenDataDirectory | Command::OpenLogDirectory => {
                 let directory = if matches!(command, Command::OpenLogDirectory) {
@@ -294,28 +335,35 @@ pub(crate) fn worker(
                     .ok_or_else(|| "尚未选定或初始化目录；未打开。".to_string())
                     .and_then(|path| open_directory(&path))
             }
-            Command::Load => session.load(&options).map(|config| {
-                let message = if matches!(
-                    options.command,
-                    super::super::Command::Start | super::super::Command::Restart
-                ) {
-                    next = Some(Command::Start(Box::default()));
-                    "配置已加载；正在按命令启动已保存配置……"
-                } else if session.saved.is_none() {
-                    "首次打开：尚无已保存配置；请先完成设置并保存。"
-                } else if !config.proxy.auto_start {
-                    "配置已加载；已关闭打开软件后自动启动代理，可手动启动。"
-                } else if config.upstream.url.is_empty() {
-                    "配置已加载；上游未配置，请先填写并保存有效配置。"
-                } else if !config.listen.address.is_loopback() {
-                    "配置已加载；非回环监听需要手动启动并确认风险，未自动启动。"
-                } else {
-                    next = Some(Command::Start(Box::default()));
-                    "配置已加载；正在使用已保存配置自动启动代理……"
-                };
-                loaded = Some(config);
-                message.to_string()
-            }),
+            Command::Load => {
+                let requested_start = std::mem::take(&mut initial_start);
+                let result = session.load(&options);
+                // 运行中拒绝加载时保留草稿；配置已接受、仅附属服务失败时同步实际基线。
+                if result.is_err() && session.handle.is_none() {
+                    loaded = session.saved.clone();
+                }
+                result.map(|config| {
+                    let message = if requested_start {
+                        next = Some(Command::Start(Box::default()));
+                        "配置已加载；正在按命令启动已保存配置……"
+                    } else if session.saved.is_none() {
+                        "首次打开：尚无已保存配置；请先完成设置并保存。"
+                    } else if !config.proxy.auto_start {
+                        "配置已加载；已关闭打开软件后自动启动代理，可手动启动。"
+                    } else if config.upstream.url.is_empty() {
+                        "配置已加载；上游未配置，请先填写并保存有效配置。"
+                    } else if session.lan_remembered {
+                        "已记住非回环监听风险确认，请手动启动代理；不会自动启动。"
+                    } else if !config.listen.address.is_loopback() {
+                        "配置已加载；非回环监听需要手动启动并确认风险，未自动启动。"
+                    } else {
+                        next = Some(Command::Start(Box::default()));
+                        "配置已加载；正在使用已保存配置自动启动代理……"
+                    };
+                    loaded = Some(config);
+                    message.to_string()
+                })
+            }
             Command::Save {
                 config,
                 plaintext_confirmed,
@@ -326,56 +374,49 @@ pub(crate) fn worker(
                 directory,
                 config,
                 plaintext_confirmed,
-                apply,
-            } => {
-                let scoped = session
-                    .selection
-                    .as_ref()
-                    .is_some_and(|s| same_directory(&s.directory, &directory));
-                if !scoped {
-                    Err("配置目录已改变；风险确认失效，请重新确认。".into())
-                } else if let Err(error) = session.check_baseline() {
-                    Err(error)
-                } else if apply {
-                    let result = session.save_and_apply_authorized(
-                        &runtime,
-                        &exit,
-                        &config,
-                        plaintext_confirmed,
-                        true,
-                    );
-                    loaded = session.saved.clone();
-                    result
-                } else if session.saved.as_ref() != Some(config.as_ref()) {
-                    Err("已保存配置已改变；风险确认失效，不使用草稿启动。".into())
-                } else {
-                    start_authorized(&runtime, &mut session, &exit, true)
-                }
-            }
+                action,
+                consent,
+            } => session
+                .check_lan_request(&directory, &config, action, consent)
+                .and_then(|()| match action {
+                    LanAction::SaveAndApply => {
+                        apply(&mut session, &config, plaintext_confirmed, Some(consent))
+                    }
+                    LanAction::Start => {
+                        start_authorized(&runtime, &mut session, &exit, Some(consent))
+                    }
+                    LanAction::Restart => stop(&runtime, &mut session).and_then(|()| {
+                        start_authorized(&runtime, &mut session, &exit, Some(consent))
+                    }),
+                }),
+            Command::ForgetLanConsent { directory } => session.forget_lan(&directory),
             Command::Start(draft) => {
                 drop(draft); // 兼容参数必须丢弃；只能启动已保存配置。
                 start(&runtime, &mut session, &exit)
             }
             Command::Restart => {
-                stop(&runtime, &mut session).and_then(|()| start(&runtime, &mut session, &exit))
+                if session
+                    .saved
+                    .as_ref()
+                    .is_some_and(|c| !c.listen.address.is_loopback())
+                {
+                    Err("非回环监听需要在界面手动重启并确认风险；未停止代理。".into())
+                } else {
+                    stop(&runtime, &mut session).and_then(|()| start(&runtime, &mut session, &exit))
+                }
             }
             Command::SaveAndApply {
                 config,
                 plaintext_confirmed,
-            } => {
-                let result = session.save_and_apply(&runtime, &exit, &config, plaintext_confirmed);
-                loaded = session.saved.clone();
-                result
-            }
+            } => apply(&mut session, &config, plaintext_confirmed, None),
             Command::Rollback { confirmed } => {
                 if !confirmed {
                     Err("回滚会覆盖当前已保存配置并重启；必须由用户明确确认。".into())
                 } else if let Some(previous) = session.rollback.clone() {
-                    let result = session.save_and_apply(&runtime, &exit, &previous, true);
+                    let result = apply(&mut session, &previous, true, None);
                     if result.is_ok() {
                         session.rollback = None;
                     }
-                    loaded = session.saved.clone();
                     result
                 } else {
                     Err("没有可回滚的配置。".into())
@@ -392,7 +433,7 @@ pub(crate) fn worker(
                 autostart_events.publish(result.unwrap_or_else(AutostartResponse::Error));
                 publish(
                     &events,
-                    session.event(message, session.saved.clone()),
+                    session.event(EventKind::Autostart, message, session.saved.clone()),
                     &exit,
                 );
                 continue;
@@ -404,13 +445,22 @@ pub(crate) fn worker(
             | Command::ConfigRestoreConfirm { .. }
             | Command::ConfigMigrationPreview { .. }
             | Command::ConfigMigrationConfirm { .. } => {
-                let migrating = matches!(
-                    &command,
-                    Command::ConfigMigrationConfirm { confirmed: true }
-                );
+                let source = session.selection.as_ref().map(|s| s.directory.clone());
                 let response = session.config_command(command);
-                if migrating && let Some(selection) = &session.selection {
+                // 只有迁移发布后才会切换目录；此时目标服务初始化仍可能失败。
+                if let Some(selection) = &session.selection
+                    && source.as_ref() != Some(&selection.directory)
+                {
                     options.config_dir = Some(selection.directory.clone());
+                    loaded = session.saved.clone();
+                } else if matches!(
+                    response,
+                    Ok(ConfigResponse::Imported
+                        | ConfigResponse::Restored { .. }
+                        | ConfigResponse::CommittedWarning(_))
+                ) {
+                    // 后续重新加载也可能失败或未入队，不能依赖它发布已提交的配置。
+                    loaded = session.saved.clone();
                 }
                 let message = match &response {
                     Ok(_) => "配置操作完成；预览、导出或恢复详情见独立配置事件。".to_string(),
@@ -418,13 +468,20 @@ pub(crate) fn worker(
                 };
                 session.load_window(&window_events);
                 config_events.publish(response.unwrap_or_else(ConfigResponse::Error));
-                let config = migrating.then(|| session.saved.clone()).flatten();
-                publish(&events, session.event(message, config), &exit);
+                publish(
+                    &events,
+                    session.event(EventKind::ConfigFile, message, loaded),
+                    &exit,
+                );
                 continue;
             }
 
             Command::Stop => {
-                publish(&events, session.event("正在停止代理……".into(), None), &exit);
+                publish(
+                    &events,
+                    session.event(EventKind::Operation, "正在停止代理……".into(), None),
+                    &exit,
+                );
                 stop(&runtime, &mut session).map(|()| {
                     session.log_runtime(RuntimeEvent::ListenerStopped, false);
                     "代理已停止。".into()
@@ -450,6 +507,7 @@ pub(crate) fn worker(
         publish(
             &events,
             session.event(
+                kind,
                 result.unwrap_or_else(|error| format!("操作失败：{error}")),
                 loaded,
             ),

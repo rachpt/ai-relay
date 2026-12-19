@@ -351,17 +351,7 @@ pub(super) unsafe fn command(hwnd: HWND, state: *mut State, id: u32) {
     unsafe {
         let result = match id {
             RESTART if (*state).settings.overview_available() => {
-                match (*state).controller.send(Command::Restart) {
-                    Ok(()) => {
-                        (*state).settings.disable();
-                        settings::set_text(
-                            (*state).status_label,
-                            "代理重启中：仅使用已保存配置；非回环监听须重新明确授权。\r\n未保存草稿不参与本次重启。",
-                        );
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                return settings::handle_command(hwnd, state, RESTART);
             }
             COPY_URL => {
                 let address = (*state)

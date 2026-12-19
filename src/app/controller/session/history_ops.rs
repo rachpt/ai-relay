@@ -107,12 +107,27 @@ impl Session {
             .as_ref()
             .ok_or("尚未确定配置目录。")?
             .config_path();
-        let result = config::save_config_atomic_checked(&path, &config, self.baseline.as_ref());
-        if result.is_ok() || matches!(result, Err(ConfigError::BackupPublicationFailed { .. })) {
-            self.baseline = Some(config.clone());
-            self.saved = Some(config);
-        }
-        result.map_err(|error| format!("历史策略和数据库清理已生效（删除 {} 条），但配置持久化未完整成功：{}；属于部分完成，代理未停止，未自动回滚，请查询存储并检查配置。", report.removed_records, config_error(&error)))?;
-        Ok(HistoryResponse::PolicyChanged { directory, report })
+        let backup_warning = match config::save_config_atomic_checked(
+            &path,
+            &config,
+            self.baseline.as_ref(),
+        ) {
+            Ok(()) => None,
+            Err(error @ ConfigError::BackupPublicationFailed { .. }) => Some(config_error(&error)),
+            Err(error) => {
+                return Err(format!(
+                    "历史策略和数据库清理已生效（删除 {} 条），但配置持久化未完整成功：{}；属于部分完成，代理未停止，未自动回滚，请查询存储并检查配置。",
+                    report.removed_records,
+                    config_error(&error)
+                ));
+            }
+        };
+        self.baseline = Some(config.clone());
+        self.saved = Some(config);
+        Ok(HistoryResponse::PolicyChanged {
+            directory,
+            report,
+            backup_warning,
+        })
     }
 }

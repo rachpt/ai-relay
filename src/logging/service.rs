@@ -244,6 +244,8 @@ impl LogService {
         })?
     }
     /// 队列容量创建后固定；重配不得改变它。
+    /// 文件重配明确失败时保留原运行选项和内存缓存，不回滚已执行的磁盘清理。
+    /// 等待超时不代表重配失败或取消。
     pub fn configure(&self, options: LogOptions) -> Result<()> {
         options.validate()?;
         if options.queue_capacity != self.queue_capacity {
@@ -378,16 +380,15 @@ fn run(rx: Receiver<Command>, shared: &Shared, mut files: Files, mut options: Lo
                 }
             }
             Command::Configure(next, reply) => {
-                options = next;
-                {
+                let result = files.configure(&next);
+                if let Err(e) = &result {
+                    shared.disk_error(e);
+                } else {
+                    options = next;
                     let mut memory = shared.memory();
                     while memory.entries.len() > options.recent_entries {
                         memory.entries.pop_front();
                     }
-                }
-                let result = files.configure(&options);
-                if let Err(e) = &result {
-                    shared.disk_error(e);
                 }
                 let _ = reply.send(result);
             }

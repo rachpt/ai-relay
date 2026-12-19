@@ -81,6 +81,8 @@ pub(super) unsafe fn poll(hwnd: HWND, state: *mut State) {
 }
 
 pub(super) const CONTENT: u32 = 2200;
+const MIB: u64 = 1024 * 1024;
+
 #[derive(Default)]
 pub(super) struct Logs {
     controls: Vec<(HWND, i32, i32, i32, i32)>,
@@ -103,6 +105,9 @@ pub(super) struct Logs {
     displayed_cursor: u64,
     gap: bool,
     pending: bool,
+    applying_options: bool,
+    options_locked: bool,
+    file_limit_bytes: Option<u64>,
     initialized: bool,
     visible: bool,
     rendered: String,
@@ -386,9 +391,10 @@ impl Logs {
             .map_or(null_mut(), |(h, ..)| *h)
     }
     pub fn populate_options(&mut self, options: &LoggingConfig) {
+        self.file_limit_bytes = Some(options.max_file_bytes);
         for (id, value) in [
             (2214, format!("{:?}", options.level).to_lowercase()),
-            (2215, (options.max_file_bytes / (1024 * 1024)).to_string()),
+            (2215, (options.max_file_bytes / MIB).to_string()),
             (2216, options.retained_files.to_string()),
             (2217, options.retention_days.to_string()),
             (2218, options.recent_entries.to_string()),
@@ -411,9 +417,36 @@ impl Logs {
             );
         }
     }
+    pub(super) fn lock_options(&mut self, locked: bool) {
+        if self.options_locked != locked {
+            self.options_locked = locked;
+            self.enable();
+        }
+    }
+    pub(super) fn options_locked(&self) -> bool {
+        self.options_locked
+    }
+    pub(super) fn applying_options(&self) -> bool {
+        self.applying_options
+    }
+    pub(super) fn check_options_for_save(&self, draft: &LoggingConfig) -> Result<(), String> {
+        if self.applying_options {
+            return Err("正在应用日志设置，请完成后再保存。".into());
+        }
+        if self.options_changed(draft) {
+            return Err(
+                "实时日志页有尚未应用的日志设置。请先应用日志设置，或将日志输入改回原值后再保存。"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+    pub(super) fn options_changed(&self, saved: &LoggingConfig) -> bool {
+        self.initialized && self.draft().as_ref() != Ok(saved)
+    }
     fn draft(&self) -> Result<LoggingConfig, String> {
-        let number = |id| {
-            settings::text(self.control(id))
+        let number = |input: &str| {
+            input
                 .trim()
                 .parse::<u32>()
                 .map_err(|_| "日志设置数值无效。".to_string())
@@ -438,14 +471,20 @@ impl Logs {
                 SendMessageW(self.control(2213), BM_GETCHECK, 0, 0) != 0,
             )
         };
+        // 整数 MiB 显示会丢失余数，甚至显示为 0。只为原样文本保留精确字节数。
+        let limit = settings::text(self.control(2215));
+        let max_file_bytes = match self.file_limit_bytes {
+            Some(bytes) if limit == (bytes / MIB).to_string() => bytes,
+            _ => u64::from(number(&limit)?) * MIB,
+        };
         Ok(LoggingConfig {
             level,
             file_enabled,
             access_log,
-            max_file_bytes: u64::from(number(2215)?) * 1024 * 1024,
-            retained_files: number(2216)?,
-            retention_days: number(2217)?,
-            recent_entries: number(2218)?,
+            max_file_bytes,
+            retained_files: number(&settings::text(self.control(2216)))?,
+            retention_days: number(&settings::text(self.control(2217)))?,
+            recent_entries: number(&settings::text(self.control(2218)))?,
         })
     }
     fn enable(&self) {
@@ -456,6 +495,7 @@ impl Logs {
                 if (2201..=2219).contains(&id) || id == 2222 || id == 2223 {
                     let enabled = match id {
                         2201 | 2202 | 2204 | 2207 | 2208 => true,
+                        2212..=2219 => !self.pending && self.initialized && !self.options_locked,
                         2209 => !self.pending && !self.files.is_empty(),
                         2206 => !self.pending && !self.files.is_empty() && self.initialized,
                         2222 => !self.pending && self.file_mode && self.before.is_some(),
@@ -468,8 +508,10 @@ impl Logs {
         }
     }
     fn send(&mut self, controller: &Controller, command: Command) {
+        let applying_options = matches!(command, Command::LogApplyOptions { .. });
         match controller.send(command) {
             Ok(()) => {
+                self.applying_options = applying_options;
                 self.pending = true;
                 self.message = "日志后台操作中……".into();
             }
@@ -611,6 +653,7 @@ impl Logs {
     }
     fn response(&mut self, response: LogResponse) -> Option<LoggingConfig> {
         self.pending = false;
+        self.applying_options = false;
         match response {
             LogResponse::Files(files) => {
                 let selected = self.selected_file();
@@ -713,6 +756,7 @@ impl Logs {
                 }
             }
             LogResponse::OptionsApplied { logging, persisted } => {
+                self.file_limit_bytes = Some(logging.max_file_bytes);
                 self.message = if persisted {
                     "日志设置已持久化"
                 } else {
@@ -735,6 +779,9 @@ impl Logs {
         None
     }
     pub fn handle(&mut self, controller: &Controller, id: u32) {
+        if self.options_locked && id == 2219 {
+            return;
+        }
         if self.pending && ![2201, 2202, 2204, 2207, 2208].contains(&id) {
             return;
         }

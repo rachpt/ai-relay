@@ -337,6 +337,7 @@ $usingPattern = '(?m)^using [^;\r\n]+;\r?$'
 $usings = @([regex]::Matches($joined,$usingPattern) | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique)
 $combined = ($usings -join "`n") + "`n" + [regex]::Replace($joined,$usingPattern,'')
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll,System.Windows.Forms.dll -TypeDefinition $combined
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 $layoutValidation=[CompactNative]::ValidateLayouts()
 if ($ValidateOnly) {
     Write-Output "PASS: $layoutValidation"
@@ -944,7 +945,7 @@ try {
     $stage='clean exit only own retained child / config byte equality'
     Guard
     [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002)
-    if (-not $child.WaitForExit(10000) -or $child.ExitCode -ne 0) { throw 'Own child clean exit timed out/failed; no kill' }
+    if (-not [SmokeExit]::WaitForExit($child,$window,10000,{ Guard }) -or $child.ExitCode -ne 0) { throw 'Own child clean exit timed out/failed; no kill' }
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -cne $configBytes) { throw 'Exit wrote unsaved config' }
     Record 'own child exit 1002; byte-identical config including exit' $ownedPid
 } catch {
@@ -960,7 +961,7 @@ try {
                 Assert-Identity
                 if ($window -eq [IntPtr]::Zero) { $window=[ProxyUiSmoke]::Find([uint32]$ownedPid) }
                 if ($window -ne [IntPtr]::Zero) { [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002) }
-                if (-not $child.WaitForExit(10000)) { throw 'Own cleanup exit unconfirmed; child/temp retained, never killed' }
+                if (-not [SmokeExit]::WaitForExit($child,$window,10000,{ Assert-Identity })) { throw 'Own cleanup exit unconfirmed; child/temp retained, never killed' }
             }
             $exited=$child.HasExited
             if ($exited -and $null -ne $configBytes -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -cne $configBytes) { $cleanupErrors.Add('Config differs after cleanup exit') }

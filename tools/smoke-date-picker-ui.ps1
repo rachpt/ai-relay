@@ -202,6 +202,7 @@ $usingPattern = '(?m)^using [^;\r\n]+;\r?$'
 $usings = @([regex]::Matches($joined,$usingPattern) | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique)
 $combined = ($usings -join "`n") + "`n" + [regex]::Replace($joined,$usingPattern,'')
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition $combined
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 if ($ValidateOnly) {
     Write-Output 'PASS: PowerShell parse/declaration extraction and combined C# compilation only; no EXE, GUI, network or acceptance tests run'
     return
@@ -624,7 +625,7 @@ try {
     $stage='clean exact-child exit'
     Assert-Child
     [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002)
-    if (-not $child.WaitForExit(38000)) { throw 'Owned child exit exceeded 38 seconds; no kill used' }
+    if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Child })) { throw 'Owned child exit exceeded 38 seconds; no kill used' }
     if ($child.ExitCode -ne 0) { throw "Owned child exit code $($child.ExitCode)" }
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -cne $configBytes) { throw 'Clean exit wrote unsaved config' }
     Record 'clean exact-child 1002 exit; config bytes unchanged' $ownedPid
@@ -641,7 +642,7 @@ try {
                 Assert-Identity
                 if ($window -eq [IntPtr]::Zero) { $window=[ProxyUiSmoke]::Find([uint32]$ownedPid) }
                 if ($window -ne [IntPtr]::Zero) { [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002) }
-                if (-not $child.WaitForExit(38000)) { throw 'Owned child cleanup 1002 exit timed out; process left alive, temp retained; never killed' }
+                if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Identity })) { throw 'Owned child cleanup 1002 exit timed out; process left alive, temp retained; never killed' }
             }
             $exited=$child.HasExited
         } catch { $cleanupErrors.Add($_.Exception.Message) }

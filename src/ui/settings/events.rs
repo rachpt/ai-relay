@@ -1,16 +1,15 @@
 //! 设置页后台事件轮询：文件任务、自启、配置、状态和会话用量。
 use super::*;
 use crate::{
-    app::controller::{AutostartResponse, Command, ConfigResponse},
+    app::controller::{AutostartResponse, Command, ConfigResponse, EventKind},
     config::SecretStorage,
 };
 
-pub(super) fn proxy_status(running: bool, message: &str) -> Option<String> {
-    // 启动时自动查询登录启动项，结果只属独立设置，不能覆盖代理启动失败的原因。
-    if message.contains("独立")
-        || message.contains("配置操作")
-        || message.starts_with("登录自启操作")
-    {
+pub(super) fn proxy_status(kind: EventKind, running: bool, message: &str) -> Option<String> {
+    if !matches!(
+        kind,
+        EventKind::Operation | EventKind::Settings | EventKind::Overflow
+    ) {
         return None;
     }
     Some(format!(
@@ -24,12 +23,27 @@ pub(super) fn proxy_status(running: bool, message: &str) -> Option<String> {
     ))
 }
 
+pub(super) fn finish_operation(settings: &mut Settings, logs: &mut logs::Logs, kind: EventKind) {
+    // 普通进度和队列缺口不代表保存完成。文件任务也必须等到对应的配置快照。
+    match kind {
+        EventKind::Settings if settings.pending_action.is_none() => logs.lock_options(false),
+        EventKind::ConfigFile if settings.pending_action == Some(kind) => {
+            settings.pending_action = None;
+            logs.lock_options(false);
+        }
+        EventKind::Operation if !logs.options_locked() => {}
+        _ => return,
+    }
+    settings.busy = false;
+}
+
 pub unsafe fn poll(hwnd: HWND, state: *mut State) {
     // SAFETY: Owner-thread raw State; no references cross modal preview confirmations.
     unsafe {
         if (*state).settings.modal {
             return;
         }
+        let mut storage_text_changed = false;
         let file_result = (*state)
             .settings
             .file_task
@@ -65,16 +79,24 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                     None
                 }
             };
-            if let Some(command) = command {
-                match (*state).controller.send(command) {
-                    Ok(()) => (*state).settings.action_busy = true,
-                    Err(error) => set_text((*state).status_label, &error),
-                }
+            if let Some(command) = command
+                && let Err(error) = (*state).settings.send_command(
+                    &(*state).controller,
+                    &mut (*state).logs,
+                    command,
+                )
+            {
+                set_text((*state).status_label, &error);
             }
             (*state).settings.enable();
         }
         while let Ok(response) = (*state).controller.autostart_events.try_recv() {
-            (*state).settings.action_busy = false;
+            if (*state).settings.status_in_flight {
+                (*state).settings.status_in_flight = false;
+            } else if (*state).settings.pending_action == Some(EventKind::Autostart) {
+                (*state).settings.pending_action = None;
+            }
+            let previous = text((*state).settings.login_status);
             match response {
                 AutostartResponse::State { status, persisted } => {
                     use crate::windows::autostart::Status;
@@ -107,13 +129,70 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                     );
                 }
             }
+            storage_text_changed |= previous != text((*state).settings.login_status);
             (*state).settings.enable();
         }
-        if let Ok(response) = (*state).controller.config_events.try_recv() {
-            (*state).settings.action_busy = false;
+        while let Ok(event) = (*state).controller.events.try_recv() {
+            let status_label = (*state).status_label;
+            let exiting = (*state).exiting.is_some();
+            let settings = &mut (*state).settings;
+            if let Some(config) = event.config {
+                if event.kind != EventKind::Autostart {
+                    (*state).logs.populate_options(&config.logging);
+                    (*state).theme.mode = config.ui.theme;
+                    settings.populate(config);
+                } else if let Some(saved) = settings.config.as_mut() {
+                    saved.system = config.system;
+                }
+            }
+            if event.directory_locked && !settings.locked {
+                settings.storage_index = selected(settings.storage);
+            }
+            settings.locked = event.directory_locked;
+            settings.invalidated = !event.config_valid;
+            settings.lan_remembered = event.lan_remembered;
+            settings.running = event.running;
+            finish_operation(settings, &mut (*state).logs, event.kind);
+            if settings.scope != event.directory {
+                settings.scope = event.directory.clone();
+                settings.status_requested = false;
+                storage_text_changed = true;
+                let description = match &settings.scope {
+                    Some(directory) => format!(
+                        "实际数据目录：{}\r\n配置版本：1；切换存储模式请求后台迁移检查，拒绝时不会改文件。",
+                        directory.display()
+                    ),
+                    None => "未能确定实际数据目录。".into(),
+                };
+                set_text(settings.directory, &description);
+            }
+            if let Some(directory) = event.directory {
+                (*state).history.scope(directory);
+                if !settings.status_requested && !settings.status_in_flight && !exiting {
+                    settings.status_requested =
+                        (*state).controller.send(Command::AutostartStatus).is_ok();
+                    settings.status_in_flight = settings.status_requested;
+                }
+            }
+            if let Some(status) = proxy_status(event.kind, event.running, &event.message) {
+                set_text(status_label, &status);
+            }
+            if exiting {
+                settings.busy = true;
+            }
+            settings.enable();
+            // 详情先发布，收到对应快照才继续。没有 Settings 借用跨越下方模态消息循环。
+            if event.kind != EventKind::ConfigFile || exiting {
+                continue;
+            }
+            let Ok(response) = (*state).controller.config_events.try_recv() else {
+                continue;
+            };
             let command = match response {
                 ConfigResponse::Export { text } => {
-                    (*state).settings.file(super::files::Task::Export(text));
+                    (*state)
+                        .settings
+                        .file(super::files::Task::Export(text), (*state).status_label);
                     None
                 }
                 ConfigResponse::ImportPreview { config } => {
@@ -141,7 +220,11 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                         plaintext_confirmed: plaintext,
                     })
                 }
-                ConfigResponse::RestorePreview { backup, target } => {
+                ConfigResponse::RestorePreview {
+                    backup,
+                    target,
+                    history_change,
+                } => {
                     (*state).settings.modal = true;
                     let accepted = confirm(
                         hwnd,
@@ -151,9 +234,13 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                             target.display()
                         ),
                     );
+                    let confirmed = accepted && (*state).exiting.is_none() && history_change.as_ref().is_none_or(|policy| {
+                        confirm(hwnd, &format!("备份中的历史保留策略为 {} 天／{} 条，先到先清理。恢复后可能立即永久删除超限的统计记录，配置副本不能恢复这些记录。确认应用该策略并恢复配置？", policy.retention_days, policy.max_records))
+                    });
                     (*state).settings.modal = false;
                     Some(Command::ConfigRestoreConfirm {
-                        confirmed: accepted,
+                        confirmed,
+                        confirmed_history: history_change.filter(|_| confirmed),
                     })
                 }
                 ConfigResponse::MigrationPreview {
@@ -176,7 +263,6 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                     })
                 }
                 ConfigResponse::Migrated { directory } => {
-                    (*state).settings.status_requested = false;
                     set_text(
                         (*state).status_label,
                         &format!(
@@ -203,6 +289,10 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
                     );
                     Some(Command::Load)
                 }
+                ConfigResponse::CommittedWarning(warning) => {
+                    set_text((*state).status_label, &warning);
+                    None
+                }
                 ConfigResponse::Error(error) => {
                     set_text(
                         (*state).status_label,
@@ -213,65 +303,21 @@ pub unsafe fn poll(hwnd: HWND, state: *mut State) {
             };
             if (*state).exiting.is_none()
                 && let Some(command) = command
+                && let Err(error) = (*state).settings.send_command(
+                    &(*state).controller,
+                    &mut (*state).logs,
+                    command,
+                )
             {
-                match (*state).controller.send(command) {
-                    Ok(()) => (*state).settings.action_busy = true,
-                    Err(error) => set_text((*state).status_label, &error),
-                }
+                set_text((*state).status_label, &error);
             }
-            (*state).settings.enable();
         }
-        while let Ok(event) = (*state).controller.events.try_recv() {
-            // Copy disjoint fields before borrowing Settings. EDIT notifications
-            // are filtered before State access in window_proc; no modal calls here.
-            let status_label = (*state).status_label;
-            let exiting = (*state).exiting.is_some();
-            let settings = &mut (*state).settings;
-            if let Some(config) = event.config {
-                if !event.message.contains("自启") {
-                    (*state).logs.populate_options(&config.logging);
-                    (*state).theme.mode = config.ui.theme;
-                    settings.populate(config);
-                } else if let Some(saved) = settings.config.as_mut() {
-                    saved.system = config.system;
-                }
+        if storage_text_changed && selected((*state).settings.category) == 4 {
+            (*state).page_geometry[3] = false;
+            (*state).page_positioned[3] = false;
+            if (*state).tabs.active == 3 && (*state).exiting.is_none() {
+                (*state).layout(hwnd, false);
             }
-            if event.directory_locked && !settings.locked {
-                settings.storage_index = selected(settings.storage);
-            }
-            settings.locked = event.directory_locked;
-            settings.running = event.running;
-            if !event.message.contains("自启") && !event.message.contains("配置操作") {
-                settings.busy = false;
-            }
-            if !event.message.contains("独立")
-                && !event.message.contains("配置操作")
-                && !event.message.contains("自启")
-            {
-                settings.action_busy = false;
-            }
-            if let Some(directory) = event.directory {
-                settings.scope = Some(directory.clone());
-                (*state).history.scope(directory.clone());
-                if !settings.status_requested && !exiting {
-                    settings.status_requested =
-                        (*state).controller.send(Command::AutostartStatus).is_ok();
-                }
-                set_text(
-                    settings.directory,
-                    &format!(
-                        "实际数据目录：{}\r\n配置版本：1；切换存储模式请求后台迁移检查，拒绝时不会改文件。",
-                        directory.display()
-                    ),
-                );
-            }
-            if let Some(status) = proxy_status(event.running, &event.message) {
-                set_text(status_label, &status);
-            }
-            if exiting {
-                settings.busy = true;
-            }
-            settings.enable();
         }
         // 独立快照不修改配置、busy/running 或操作结果；每次 tick 最多消费一条。
         if let Ok(text) = (*state).controller.usage_events.try_recv() {

@@ -333,6 +333,30 @@ fn history_policy_persists_checked_and_reports_partial_save_failure() {
             .retention_days,
         10
     );
+    let same_as_disk = directory.join("before-policy-change.toml");
+    config::save_config_atomic(&same_as_disk, &saved).unwrap();
+    assert!(matches!(
+        session.config_command(Command::ConfigRestorePreview { backup: same_as_disk }).unwrap(),
+        ConfigResponse::RestorePreview { history_change: Some(policy), .. } if policy == saved.history
+    ));
+    assert!(
+        session
+            .config_command(Command::ConfigRestoreConfirm {
+                confirmed: true,
+                confirmed_history: None
+            })
+            .is_err()
+    );
+    assert_eq!(
+        session
+            .history
+            .as_ref()
+            .unwrap()
+            .options
+            .unwrap()
+            .retention_days,
+        10
+    );
     session.sync_history_policy().unwrap();
     assert_eq!(
         session
@@ -365,7 +389,10 @@ fn history_policy_persists_checked_and_reports_partial_save_failure() {
         .config_command(Command::ConfigRestorePreview { backup })
         .unwrap();
     reloaded
-        .config_command(Command::ConfigRestoreConfirm { confirmed: true })
+        .config_command(Command::ConfigRestoreConfirm {
+            confirmed: true,
+            confirmed_history: Some(restored.history.clone()),
+        })
         .unwrap();
     assert_eq!(reloaded.saved.as_ref().unwrap().history, restored.history);
     assert_eq!(
@@ -467,10 +494,8 @@ fn stale_settings_cannot_reapply_old_retention_after_independent_policy_change()
     let exit = AtomicBool::new(false);
     assert!(session.save(&stale, false).unwrap_err().contains("旧草稿"));
     assert!(
-        session
-            .save_and_apply(&runtime, &exit, &stale, false)
-            .unwrap_err()
-            .contains("旧草稿")
+        matches!(session.save_and_apply(&runtime, &exit, &stale, false, None),
+            Err(session::SaveError::NotCommitted(error)) if error.contains("旧草稿"))
     );
     assert_eq!(session.saved.as_ref().unwrap().history.max_records, 100_000);
     assert_eq!(
@@ -822,10 +847,8 @@ fn saved_start_restart_and_external_apply_guard() {
     external.proxy.auto_start = true;
     config::save_config_atomic(&directory.join("config.toml"), &external).unwrap();
     assert!(
-        session
-            .save_and_apply(&runtime, &exit, &saved, false)
-            .unwrap_err()
-            .contains("外部")
+        matches!(session.save_and_apply(&runtime, &exit, &saved, false, None),
+            Err(session::SaveError::NotCommitted(error)) if error.contains("外部"))
     );
     assert!(session.handle.is_some());
     assert_eq!(
@@ -839,7 +862,7 @@ fn saved_start_restart_and_external_apply_guard() {
 }
 
 #[test]
-fn lan_start_requires_explicit_authorization_on_each_attempt() {
+fn lan_once_requires_explicit_authorization_on_each_attempt() {
     let directory =
         std::env::temp_dir().join(format!("ai-relay-lan-consent-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -850,6 +873,7 @@ fn lan_start_requires_explicit_authorization_on_each_attempt() {
         .port();
     let mut saved = Config::default();
     saved.listen.address = "0.0.0.0".parse().unwrap();
+    saved.access.whitelist.push("127.0.0.1/32".parse().unwrap());
     saved.listen.port = port;
     saved.upstream.url = "http://127.0.0.1:9".into();
     saved.proxy.auto_start = false;
@@ -869,7 +893,9 @@ fn lan_start_requires_explicit_authorization_on_each_attempt() {
     let exit = AtomicBool::new(false);
     assert!(start(&runtime, &mut session, &exit).is_err());
     assert!(session.handle.is_none());
-    start_authorized(&runtime, &mut session, &exit, true).unwrap();
+    start_authorized(&runtime, &mut session, &exit, Some(LanConsent::Once)).unwrap();
+    assert!(!session.lan_remembered);
+    assert!(!directory.join(config::lan_consent::FILE_NAME).exists());
     assert!(
         session
             .handle
@@ -900,7 +926,10 @@ fn unconfirmed_actions_do_not_touch_startup_or_files() {
     );
     assert!(
         session
-            .config_command(Command::ConfigRestoreConfirm { confirmed: false })
+            .config_command(Command::ConfigRestoreConfirm {
+                confirmed: false,
+                confirmed_history: None
+            })
             .is_err()
     );
     assert!(
@@ -1032,6 +1061,7 @@ fn session_at(directory: PathBuf) -> Session {
         valid: true,
         baseline: None,
         saved: None,
+        lan_remembered: false,
         rollback: None,
         pending_import: None,
         pending_restore: None,

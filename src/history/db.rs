@@ -268,28 +268,48 @@ pub(super) fn insert_counted(
     count.cached = Some((version, after - removed as i64));
     Ok(())
 }
+// Decode the fixed on-disk fields directly instead of allocating a JSON tree
+// and cloning its tokens for every row in a report or export.
+#[derive(serde::Deserialize)]
+struct StoredReport<'a> {
+    tokens: [Option<u64>; 7],
+    #[serde(borrow)]
+    provider: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    format: std::borrow::Cow<'a, str>,
+    truncated: bool,
+    parse_error: bool,
+    limit_exceeded: bool,
+    provider_error: bool,
+    overflow: bool,
+}
+
 pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<RequestRecord> {
-    let json: String = row.get(14)?;
+    let column = row.get_ref(14)?;
+    let json = column.as_str().map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(14, column.data_type(), Box::new(error))
+    })?;
     if json.len() > 4096 {
         return Err(Error::Invalid("stored report size"));
     }
-    let v: serde_json::Value =
-        serde_json::from_str(&json).map_err(|_| Error::Invalid("stored report"))?;
-    let tokens: [Option<u64>; 7] =
-        serde_json::from_value(v["tokens"].clone()).map_err(|_| Error::Invalid("stored tokens"))?;
-    let flag = |name: &str| v[name].as_bool().ok_or(Error::Invalid("stored flag"));
-    let provider = match v["provider"].as_str() {
-        Some("unknown") => Provider::Unknown,
-        Some("chat") => Provider::OpenAiChat,
-        Some("responses") => Provider::OpenAiResponses,
-        Some("anthropic") => Provider::Anthropic,
+    // serde also accepts a positional array for structs; only objects are valid here.
+    if !json.trim_start().starts_with('{') {
+        return Err(Error::Invalid("stored report"));
+    }
+    let report: StoredReport<'_> =
+        serde_json::from_str(json).map_err(|_| Error::Invalid("stored report"))?;
+    let provider = match report.provider.as_ref() {
+        "unknown" => Provider::Unknown,
+        "chat" => Provider::OpenAiChat,
+        "responses" => Provider::OpenAiResponses,
+        "anthropic" => Provider::Anthropic,
         _ => return Err(Error::Invalid("stored provider")),
     };
-    let format = match v["format"].as_str() {
-        Some("type") => ObservationFormat::UnsupportedContentType,
-        Some("encoding") => ObservationFormat::UnsupportedContentEncoding,
-        Some("json") => ObservationFormat::Json,
-        Some("sse") => ObservationFormat::Sse,
+    let format = match report.format.as_ref() {
+        "type" => ObservationFormat::UnsupportedContentType,
+        "encoding" => ObservationFormat::UnsupportedContentEncoding,
+        "json" => ObservationFormat::Json,
+        "sse" => ObservationFormat::Sse,
         _ => return Err(Error::Invalid("stored format")),
     };
     let r = RequestRecord {
@@ -319,12 +339,12 @@ pub(super) fn decode(row: &rusqlite::Row<'_>) -> Result<RequestRecord> {
             model: row.get(7)?,
             provider,
             format,
-            usage: usage_from(tokens),
-            truncated: flag("truncated")?,
-            parse_error: flag("parse_error")?,
-            limit_exceeded: flag("limit_exceeded")?,
-            provider_error: flag("provider_error")?,
-            arithmetic_overflow: flag("overflow")?,
+            usage: usage_from(report.tokens),
+            truncated: report.truncated,
+            parse_error: report.parse_error,
+            limit_exceeded: report.limit_exceeded,
+            provider_error: report.provider_error,
+            arithmetic_overflow: report.overflow,
         },
     };
     r.validate()?;
@@ -363,11 +383,8 @@ pub(super) fn add(s: &mut Summary, r: &RequestRecord) {
 }
 pub(super) fn alias(c: &Connection, credential: &CredentialId) -> Result<Option<CredentialAlias>> {
     let value: Option<String> = c
-        .query_row(
-            "SELECT alias FROM credential_aliases WHERE credential=?",
-            [credential.as_str()],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT alias FROM credential_aliases WHERE credential=?")?
+        .query_row([credential.as_str()], |r| r.get(0))
         .optional()?;
     value.map(|v| CredentialAlias::new(&v)).transpose()
 }

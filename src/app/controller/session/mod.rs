@@ -14,6 +14,7 @@ use std::{
 use crate::{
     config::{
         self, Config, ConfigError, DirectorySelection, DirectorySource, SecretStorage, StorageMode,
+        lan_consent,
     },
     logging::{LogService, RuntimeEvent},
     proxy::{self, ProxyHandle, ProxyMetrics},
@@ -25,19 +26,49 @@ use super::{
     history::HistoryOwner,
     logging::LogSource,
     results::ResultQueue,
-    types::{Event, HistoryResponse, WindowResponse},
+    types::{Event, EventKind, HistoryResponse, LanConsent, WindowResponse},
     util::{OverviewState, config_error, proxy_error, same_directory, validation_error},
 };
 
 mod config_ops;
 mod history_ops;
+mod lan;
 mod log_ops;
+
+/// 只有持久化层确认主文件已经提交，才允许回填界面、更新回滚点。
+/// 配置值相同并不能证明这次写入成功。
+#[derive(Debug)]
+pub(super) enum SaveError {
+    NotCommitted(String),
+    Committed(String),
+}
+
+impl SaveError {
+    pub(super) fn into_message(self) -> String {
+        match self {
+            Self::NotCommitted(message) | Self::Committed(message) => message,
+        }
+    }
+}
+
+impl From<String> for SaveError {
+    fn from(message: String) -> Self {
+        Self::NotCommitted(message)
+    }
+}
+
+impl From<&str> for SaveError {
+    fn from(message: &str) -> Self {
+        Self::NotCommitted(message.into())
+    }
+}
 
 pub(super) struct Session {
     pub(super) selection: Option<DirectorySelection>,
     pub(super) valid: bool,
     pub(super) baseline: Option<Config>,
     pub(super) saved: Option<Config>,
+    pub(super) lan_remembered: bool,
     pub(super) rollback: Option<Config>,
     pub(super) pending_import: Option<Config>,
     pub(super) pending_restore: Option<(PathBuf, Option<config::RestoreBaseline>, Config)>,
@@ -61,11 +92,14 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn event(&self, message: String, config: Option<Config>) -> Event {
+    pub(super) fn event(&self, kind: EventKind, message: String, config: Option<Config>) -> Event {
         Event {
+            kind,
             config,
             directory: self.selection.as_ref().map(|s| s.directory.clone()),
             directory_locked: self.locked,
+            config_valid: self.valid,
+            lan_remembered: self.lan_remembered,
             running: self.handle.is_some(),
             message,
         }
@@ -78,11 +112,13 @@ impl Session {
         self.valid = false;
         self.baseline = None;
         self.saved = None;
+        self.lan_remembered = false;
         self.pending_import = None;
         self.pending_restore = None;
         self.pending_migration = None;
         self.rollback = None;
         self.locked = true;
+        self.selection = None;
         let selection = paths::discover_directory(options.config_dir.as_deref())?;
         self.locked =
             !selection.needs_initialization || selection.source != DirectorySource::Standard;
@@ -106,6 +142,7 @@ impl Session {
         if !selection.needs_initialization {
             self.sync_history_policy()?;
             self.ensure_log(&config.logging)?;
+            self.lan_remembered = lan_consent::remembered(&selection.directory, &config);
             self.log_runtime(RuntimeEvent::ConfigurationApplied, false);
         }
         Ok(config)
@@ -123,6 +160,31 @@ impl Session {
     }
 
     pub(super) fn save(&mut self, config: &Config, confirmed: bool) -> Result<(), String> {
+        self.save_checked(config, confirmed)
+            .map_err(SaveError::into_message)
+    }
+
+    fn commit_config(&mut self, config: &Config) -> Result<(), String> {
+        self.baseline = Some(config.clone());
+        let previous = self.saved.replace(config.clone());
+        // 加载时记录可能暂时不可读，不能仅凭界面缓存判断是否存在旧确认。
+        if previous
+            .as_ref()
+            .is_none_or(|old| !lan_consent::same_scope(old, config))
+        {
+            self.lan_remembered = false;
+            let selection = self
+                .selection
+                .as_ref()
+                .ok_or("配置已提交但数据目录未知。")?;
+            lan_consent::invalidate(&selection.directory, previous.as_ref(), config).map_err(
+                |_| "配置已提交，但旧的非回环监听确认未能撤销，请检查 lan-consent.dat。",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn save_checked(&mut self, config: &Config, confirmed: bool) -> Result<(), SaveError> {
         self.check_history_draft(config)?;
         if !self.valid {
             return Err("配置未成功加载，禁止覆盖；请修复原文件后重新加载。".into());
@@ -185,14 +247,15 @@ impl Session {
         let committed =
             result.is_ok() || matches!(result, Err(ConfigError::BackupPublicationFailed { .. }));
         if committed {
-            self.baseline = Some(config.clone());
-            self.saved = Some(config.clone());
             target.needs_initialization = false;
             *selection = target;
             self.locked = true;
             let portable = selection.source == DirectorySource::Portable;
             let directory = selection.directory.clone();
             let mut failures = Vec::new();
+            if let Err(error) = self.commit_config(config) {
+                failures.push(error);
+            }
             if let Err(e) = &result {
                 failures.push(config_error(e));
             }
@@ -221,10 +284,10 @@ impl Session {
             return if failures.is_empty() {
                 Ok(())
             } else {
-                Err(failures.join("\n"))
+                Err(SaveError::Committed(failures.join("\n")))
             };
         }
-        result.map_err(|e| config_error(&e))
+        result.map_err(|e| SaveError::NotCommitted(config_error(&e)))
     }
 
     pub(super) fn check_baseline(&self) -> Result<(), String> {
@@ -251,18 +314,8 @@ impl Session {
         exit: &AtomicBool,
         config: &Config,
         confirmed: bool,
-    ) -> Result<String, String> {
-        self.save_and_apply_authorized(runtime, exit, config, confirmed, false)
-    }
-
-    pub(super) fn save_and_apply_authorized(
-        &mut self,
-        runtime: &tokio::runtime::Runtime,
-        exit: &AtomicBool,
-        config: &Config,
-        confirmed: bool,
-        allow_lan: bool,
-    ) -> Result<String, String> {
+        consent: Option<LanConsent>,
+    ) -> Result<String, SaveError> {
         // Independently confirmed retention changes may be newer than an already
         // queued GUI draft; reject it before stopping the currently running proxy.
         self.check_history_draft(config)?;
@@ -272,8 +325,8 @@ impl Session {
         config
             .validate_for_start()
             .map_err(|e| validation_error(e.field))?;
-        if !config.listen.address.is_loopback() && !allow_lan {
-            return Err("非回环监听需要本次操作的风险确认；未停止、未保存。".into());
+        if !config.listen.address.is_loopback() && consent.is_none() {
+            return Err("非回环监听需要手动确认风险；未停止、未保存。".into());
         }
         if self
             .saved
@@ -287,26 +340,34 @@ impl Session {
         let previous = self.saved.clone();
         let was_running = self.handle.is_some();
         stop(runtime, self)?;
-        if let Err(error) = self.save(config, confirmed) {
-            if self.saved.as_ref() == Some(config) {
+        match self.save_checked(config, confirmed) {
+            Ok(()) => {}
+            Err(SaveError::Committed(error)) => {
                 self.rollback = previous;
-                return Err(format!(
+                return Err(SaveError::Committed(format!(
                     "代理已停止；配置已提交但附属操作失败：{error}。未自动回滚，可明确确认回滚。"
-                ));
+                )));
             }
-            let recovery = if was_running {
-                start(runtime, self, exit)
-            } else {
-                Ok("原代理原本已停止。".into())
-            };
-            return Err(format!(
-                "保存失败：{error}；旧配置未被主动覆盖；恢复运行结果：{}",
-                recovery.unwrap_or_else(|e| e)
-            ));
+            Err(SaveError::NotCommitted(error)) => {
+                let recovery = if was_running {
+                    start(runtime, self, exit)
+                } else {
+                    Ok("原代理原本已停止。".into())
+                };
+                return Err(SaveError::NotCommitted(format!(
+                    "保存失败：{error}；旧配置未被主动覆盖；恢复运行结果：{}",
+                    recovery.unwrap_or_else(|e| e)
+                )));
+            }
         }
         self.rollback = previous;
-        start_authorized(runtime, self, exit, allow_lan).map(|message| format!("配置已保存并应用；{message}"))
-            .map_err(|error| format!("配置已保存，但启动失败：{error}。代理未运行；未自动回滚，可由用户明确确认 Rollback。"))
+        start_authorized(runtime, self, exit, consent)
+            .map(|message| format!("配置已保存并应用；{message}"))
+            .map_err(|error| {
+                SaveError::Committed(format!(
+                    "配置已保存，但启动失败：{error}。代理未运行；未自动回滚，可由用户明确确认 Rollback。"
+                ))
+            })
     }
 
     pub(super) fn load_window(&mut self, events: &ResultQueue<WindowResponse>) {
@@ -410,14 +471,14 @@ pub(super) fn start(
     session: &mut Session,
     exit: &AtomicBool,
 ) -> Result<String, String> {
-    start_authorized(runtime, session, exit, false)
+    start_authorized(runtime, session, exit, None)
 }
 
 pub(super) fn start_authorized(
     runtime: &tokio::runtime::Runtime,
     session: &mut Session,
     exit: &AtomicBool,
-    allow_lan: bool,
+    consent: Option<LanConsent>,
 ) -> Result<String, String> {
     if !session.valid {
         return Err("配置未成功加载，禁止启动。".into());
@@ -432,14 +493,17 @@ pub(super) fn start_authorized(
         .saved
         .clone()
         .ok_or("没有已保存配置；请先保存设置。")?;
-    if !config.listen.address.is_loopback() && !allow_lan {
-        return Err("非回环监听需要 UI 本次风险确认；CLI/自动启动未执行。".into());
+    if !config.listen.address.is_loopback() && consent.is_none() {
+        return Err("非回环监听需要在界面手动启动并确认风险；CLI/自动启动未执行。".into());
     }
     config
         .validate_for_start()
         .map_err(|e| validation_error(e.field))?;
     session.ensure_history()?;
     session.prepare_start_log(&config)?;
+    if consent == Some(LanConsent::Reuse) {
+        session.check_remembered(&config)?;
+    }
     session.grace = u64::from(config.network.shutdown_grace_secs);
     let handle = runtime.block_on(async {
         tokio::select! {
@@ -448,10 +512,13 @@ pub(super) fn start_authorized(
             _ = tokio::time::sleep(Duration::from_secs(30)) => Err("代理初始化超过 30 秒，已取消启动。".into()),
         }
     })?;
-    let message = format!(
+    let mut message = format!(
         "代理运行中；实际监听 {}，使用已保存配置。",
         handle.local_addr()
     );
+    if consent == Some(LanConsent::Remember) && !config.listen.address.is_loopback() {
+        message.push_str(session.remember_lan(&config));
+    }
     *session
         .overview
         .lock()

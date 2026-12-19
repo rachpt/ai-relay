@@ -136,6 +136,12 @@ impl History {
         }
     }
 
+    pub(super) fn policy_pending(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.key == "policy")
+    }
+
     pub(super) fn take_applied_policy(&mut self) -> Option<db::Options> {
         self.applied_policy.take()
     }
@@ -170,6 +176,7 @@ pub(super) unsafe fn command(hwnd: HWND, state: *mut State, id: u32) {
                         "将历史策略保存为 {retention_days} 天／{max_records} 条，先到先清理。后台可能立即删除超出范围的历史记录，不可撤销。保留别名、HMAC身份、配置密钥和日志。确认保存并应用？"
                     ),
                     Command::HistoryConfigure {
+                        directory: scope.clone(),
                         retention_days,
                         max_records,
                         confirmed: true,

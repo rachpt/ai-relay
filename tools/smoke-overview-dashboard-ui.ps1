@@ -661,6 +661,7 @@ $combined = ($usings -join "`n") + "`n" + [regex]::Replace($joined,$usingPattern
 Write-Output 'PRECHECK: compiling isolated helper declarations (no target process started)'
 $precheckClock=[Diagnostics.Stopwatch]::StartNew()
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition $combined
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 Write-Output ('PRECHECK: helper compilation completed in {0:F2}s' -f $precheckClock.Elapsed.TotalSeconds)
 $tokens=$null; $parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
@@ -1320,7 +1321,7 @@ try {
     $stage='normal owned-child exit'
     Assert-Child
     [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002)
-    if (-not $child.WaitForExit(38000) -or $child.ExitCode -ne 0) { throw 'Normal 1002 exit failed/exceeded 38 seconds' }
+    if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Child }) -or $child.ExitCode -ne 0) { throw 'Normal 1002 exit failed/exceeded 38 seconds' }
     Assert-ConfigUnchanged
     Record 'normal 1002 exit / private config bytes unchanged' $ownedPid
 } catch {
@@ -1336,7 +1337,7 @@ try {
                 Assert-Identity
                 if ($window -eq [IntPtr]::Zero) { $window=[ProxyUiSmoke]::Find([uint32]$ownedPid) }
                 if ($window -ne [IntPtr]::Zero) { [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002) }
-                if (-not $child.WaitForExit(38000)) {
+                if (-not [SmokeExit]::WaitForCleanup($child,$window,38000,{ Assert-Identity })) {
                     Assert-Identity
                     $child.Kill()
                     if (-not $child.WaitForExit(5000)) { throw 'Pinned child termination exceeded five seconds' }

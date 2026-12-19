@@ -179,11 +179,11 @@ fn unprotect(_: &[u8]) -> Result<Vec<u8>, ConfigError> {
 }
 
 #[cfg(windows)]
-fn protect(input: &[u8]) -> Result<Vec<u8>, ConfigError> {
+pub(super) fn protect(input: &[u8]) -> Result<Vec<u8>, ConfigError> {
     windows::crypt(input, true)
 }
 #[cfg(windows)]
-fn unprotect(input: &[u8]) -> Result<Vec<u8>, ConfigError> {
+pub(super) fn unprotect(input: &[u8]) -> Result<Vec<u8>, ConfigError> {
     windows::crypt(input, false)
 }
 

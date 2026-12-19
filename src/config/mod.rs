@@ -2,6 +2,8 @@
 //! Windows 支持当前用户 DPAPI、原子保存、备份恢复和安全导入导出；不实现目录迁移或系统自启。
 mod directory;
 mod file;
+#[cfg(windows)]
+pub(crate) mod lan_consent;
 mod model;
 mod persistence;
 mod secrets;

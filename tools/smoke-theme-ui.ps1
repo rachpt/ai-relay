@@ -10,6 +10,7 @@ $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'smoke-proxy-ui.ps1'))
 $match = [regex]::Match($source, "(?s)Add-Type -TypeDefinition @'\r?\n(.*?)\r?\n'@")
 if (-not $match.Success) { throw 'Win32 smoke helper declaration not found' }
 if (-not ('ProxyUiSmoke' -as [type])) { Add-Type -TypeDefinition $match.Groups[1].Value }
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -163,9 +164,13 @@ try {
                 } catch {
                     Write-Warning "Could not request test-child exit: $($_.Exception.Message)"
                 }
-                if (-not $child.WaitForExit(38000)) {
+                if (-not [SmokeExit]::WaitForCleanup($child, $window, 38000, {
+                    [ProxyUiSmoke]::CheckOwner($window, [uint32]$child.Id)
+                    if ($child.Path -ine $exe) { throw 'Test child executable changed' }
+                })) {
                     # Kill through the exact Process object we created, never by name
                     # or a fresh PID lookup that could target an unrelated process.
+                    [SmokeExit]::CheckProcess($child.Handle, [uint32]$child.Id, $exe)
                     $child.Kill()
                     if (-not $child.WaitForExit(10000)) { throw 'Test child did not exit after termination' }
                 }

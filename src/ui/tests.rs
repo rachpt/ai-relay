@@ -6,7 +6,7 @@ use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 pub(super) struct NativeState {
     pub(super) state: Box<State>,
     pub(super) hwnd: HWND,
-    directory: std::path::PathBuf,
+    pub(super) directory: std::path::PathBuf,
 }
 
 impl NativeState {
@@ -57,13 +57,16 @@ impl NativeState {
             logs: logs::Logs::default(),
             history: history::History::default(),
             controller,
+            exit_prompt: false,
+            exit_after_settings: None,
             exiting: None,
             dpi: 96,
             page_initialized: false,
             page_geometry: [false; 4],
             page_positioned: [false; 4],
             pages_prelaid: false,
-            layout_size: (0, 0, 0, 0),
+            layout_size: (0, 0, 0),
+            page_widths: [0; 4],
             taskbar_created: u32::MAX,
             tray_present: false,
             close_notice_shown: false,
@@ -251,6 +254,124 @@ fn native_initial_log_cache_uses_its_own_minimum_height() {
         assert_eq!(cached.top, first.top);
         assert_eq!(cached.bottom, first.bottom);
     }
+}
+
+#[test]
+fn log_page_scrollbar_and_local_reflows_leave_fixed_chrome_alone() {
+    use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, ValidateRect};
+    let mut native = NativeState::new();
+    // Only the log page needs a vertical scrollbar at this height.
+    resize_client(&mut native, 1000, 880, 96);
+    native.state.show_page(3);
+    let tab = native.state.tabs.handle;
+    let fixed = [
+        native.state.menu_button,
+        native.state.brand_icon,
+        native.state.brand_label,
+        native.state.status_label,
+    ];
+    let bounds = |handle| {
+        let mut rect = RECT::default();
+        // SAFETY: Live HWND in this test's stable window tree.
+        assert_ne!(unsafe { GetWindowRect(handle, &mut rect) }, 0);
+        (rect.left, rect.top, rect.right, rect.bottom)
+    };
+    // SAFETY: Show only this off-screen test window, without activation or hardware input.
+    unsafe { ShowWindow(native.hwnd, SW_SHOWNOACTIVATE) };
+    let original = bounds(tab);
+    let full = native.state.page_widths[3];
+    for page in [2, 3, 2, 0, 2, 3] {
+        for handle in fixed {
+            // SAFETY: Clear existing damage only on the test window's fixed children.
+            unsafe { ValidateRect(handle, null()) };
+        }
+        native.state.show_page(page);
+        assert_eq!(native.state.tabs.selection(), page);
+        assert_eq!(native.state.page_widths[page] < full, page == 2);
+        assert!(
+            native.state.page_positioned[3],
+            "log scrollbar evicted the settings layout"
+        );
+        assert!(
+            native.state.page_positioned[2],
+            "switching away evicted the log layout"
+        );
+        assert_eq!(
+            bounds(tab),
+            original,
+            "changing the document must not resize the tab strip"
+        );
+        for handle in fixed {
+            // SAFETY: Query only the test-owned HWND, no synchronous erasure.
+            assert_eq!(
+                unsafe { GetUpdateRect(handle, null_mut(), 0) },
+                0,
+                "page switch dirtied fixed chrome"
+            );
+        }
+        // SAFETY: No change to navigation selection or focus during a form or grip layout.
+        unsafe { ValidateRect(tab, null()) };
+        native.state.layout(native.hwnd, true);
+        assert_eq!(
+            unsafe { GetUpdateRect(tab, null_mut(), 0) },
+            0,
+            "local reflow invalidated navigation"
+        );
+        assert_ne!(
+            unsafe { GetUpdateRect(native.state.viewport.handle, null_mut(), 0) },
+            0
+        );
+    }
+    resize_client(&mut native, 900, 880, 96);
+    assert_ne!(
+        bounds(tab),
+        original,
+        "actual window resize must still resize the header"
+    );
+}
+
+#[test]
+fn delayed_settings_category_notification_during_logs_reflows_only_the_form() {
+    let mut native = NativeState::new();
+    resize_client(&mut native, 1000, 880, 96);
+    native.state.show_page(3);
+    // SAFETY: Change the native selection before delivery of its posted WM_COMMAND.
+    unsafe { SendMessageW(native.control(2039), CB_SETCURSEL, 3, 0) };
+    native.state.show_page(2);
+    let log = native.rect(native.control(logs::CONTENT));
+    native.command(2039, None);
+    assert!(!native.state.page_geometry[3] && !native.state.page_positioned[3]);
+    assert!(native.state.page_positioned[2]);
+    assert_eq!(native.rect(native.control(logs::CONTENT)).top, log.top);
+    native.state.show_page(3);
+    assert_eq!(
+        native.rect(native.control(2050)).top,
+        100 + 24 - HEADER_HEIGHT
+    );
+    assert_eq!(native.rect(native.control(2001)).top, 362 - HEADER_HEIGHT);
+}
+
+#[test]
+fn fractional_dpi_measures_the_same_form_width_as_the_arranged_rows() {
+    let mut native = NativeState::new();
+    native.state.show_page(3);
+    native.command(2039, Some(4));
+    let dpi = 202;
+    native.state.dpi = dpi;
+    let width = scale(688, dpi) - 1;
+    let client = width + 2 * scale(24, dpi);
+    let height = native.state.page_height(0, 3, client);
+    native.state.settings.layout(dpi, width, height);
+    assert_eq!(
+        height,
+        scale(590, dpi)
+            + scale(32, dpi)
+            + scale(status_bar::HEIGHT + viewport::BOTTOM_PADDING, dpi)
+    );
+    assert_eq!(
+        native.rect(native.control(2004)).bottom,
+        height - scale(status_bar::HEIGHT + viewport::BOTTOM_PADDING, dpi)
+    );
 }
 
 #[test]
@@ -468,8 +589,8 @@ fn native_settings_scroll_extent_tracks_category_instead_of_an_empty_page() {
             unsafe { GetClientRect(native.state.viewport.handle, &mut host) },
             0
         );
-        let right = host.right - scale(24, dpi);
-        for (id, left, cap) in [(2039, 24, 864), (2030, 180, 456)] {
+        let right = scale(24, dpi) + (host.right - 2 * scale(24, dpi)).clamp(1, scale(688, dpi));
+        for (id, left, cap) in [(2039, 24, 688), (2030, 136, 456)] {
             if id == 2030 && category != 5 {
                 continue;
             }
@@ -484,15 +605,17 @@ fn native_settings_scroll_extent_tracks_category_instead_of_an_empty_page() {
         // This bounded dropdown is laid out for every category, even while
         // hidden, and must use the current native scrollbar width.
         let input = native.rect(native.control(2010));
-        assert_eq!(input.left, scale(180, dpi));
+        assert_eq!(input.left, scale(136, dpi));
         assert_eq!(
             input.right,
-            right.min(scale(180 + 320, dpi)),
+            right.min(scale(136, dpi) + scale(320, dpi)),
             "category {category} input used the previous scrollbar width or lost its cap"
         );
     };
     for dpi in [96, 144, 192] {
         for (width, height) in [
+            (640, 480),
+            (1000, 480),
             (1000, 560),
             (800, 560),
             (1000, 680),
@@ -507,7 +630,7 @@ fn native_settings_scroll_extent_tracks_category_instead_of_an_empty_page() {
                 native.command(2039, Some(category));
                 assert_widths(&native, category, dpi);
                 let offset = native.scroll(SB_BOTTOM);
-                let last = native.rect(native.control(2001));
+                let last = native.rect(native.control(2003));
                 let footer = native.rect(native.state.status_label);
                 let mut host = RECT::default();
                 // SAFETY: Live host after native scrollbar visibility settled.
@@ -515,24 +638,27 @@ fn native_settings_scroll_extent_tracks_category_instead_of_an_empty_page() {
                     unsafe { GetClientRect(native.state.viewport.handle, &mut host) },
                     0
                 );
-                let content_width = (host.right - scale(48, dpi)).max(1);
+                let content_width = (host.right - 2 * scale(24, dpi)).max(1);
                 let bottom = native.state.settings.document_bottom(dpi, content_width);
-                let expected = (bottom + scale(status_bar::HEIGHT + viewport::BOTTOM_PADDING, dpi)
-                    - scale(height, dpi))
-                .max(0);
+                // WM_GETMINMAXINFO can clamp the requested short/narrow fixture.
+                // Compare against the actual viewport, not the requested outer size.
+                let expected = (bottom + scale(viewport::BOTTOM_PADDING, dpi)
+                    - scale(HEADER_HEIGHT, dpi)
+                    - host.bottom)
+                    .max(0);
                 assert_eq!(
                     offset, expected,
                     "category {category} has phantom scroll space"
                 );
                 if offset > 0 {
-                    assert_bottom_padding(&native, 2001);
+                    assert_bottom_padding(&native, 2003);
                 } else {
                     assert!(footer.top - last.bottom >= scale(viewport::BOTTOM_PADDING, dpi));
                 }
                 native.state.show_page(0);
                 native.state.show_page(3);
                 assert_eq!(native.scroll(SB_ENDSCROLL), expected);
-                assert_eq!(native.rect(native.control(2001)).bottom, last.bottom);
+                assert_eq!(native.rect(native.control(2003)).bottom, last.bottom);
                 assert_widths(&native, category, dpi);
                 assert_eq!(settings::text(draft), "[\"127.0.0.1\"]");
             }

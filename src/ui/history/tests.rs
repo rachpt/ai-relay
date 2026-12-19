@@ -17,7 +17,11 @@ fn idle_requires_no_query_file_chooser_or_confirmation() {
         key: "query".into(),
     });
     assert!(history.busy());
+    assert!(!history.policy_pending());
+    history.pending.as_mut().unwrap().key = "policy".into();
+    assert!(history.policy_pending());
     history.pending = None;
+    assert!(!history.policy_pending());
     let (_sender, receiver) = std::sync::mpsc::channel();
     history.file = Some(receiver);
     assert!(history.busy());
@@ -223,6 +227,59 @@ fn aliases_are_display_only_and_secret_like_labels_are_rejected() {
     assert!(CredentialAlias::new("sk-not-a-real-key").is_err());
     assert!(CredentialId::parse("研发客户端").is_err());
 }
+#[test]
+fn native_committed_policy_keeps_backup_warning_and_syncs_only_in_its_scope() {
+    let mut native = super::super::tests::NativeState::new();
+    let directory = std::env::temp_dir();
+    let history = &mut native.state.history;
+    history.scope(directory.clone());
+    let options = db::Options {
+        retention_days: 30,
+        max_records: 80,
+        ..Default::default()
+    };
+    let warning = "备份发布失败，请检查保留副本。";
+    for stale in [true, false] {
+        history.pending = Some(Pending {
+            scope: Some(directory.clone()),
+            generation: history.generation,
+            key: "policy".into(),
+        });
+        native
+            .state
+            .controller
+            .history_events
+            .publish(HistoryResponse::PolicyChanged {
+                directory: if stale {
+                    directory.join("old-scope")
+                } else {
+                    directory.clone()
+                },
+                report: db::PolicyReport {
+                    options,
+                    removed_records: 2,
+                    checkpoint: db::CheckpointStatus::Complete,
+                    storage: db::StorageStats {
+                        options,
+                        records: 1,
+                        aliases: 0,
+                        database_bytes: 0,
+                        wal_bytes: 0,
+                        shared_memory_bytes: 0,
+                        free_database_bytes: 0,
+                    },
+                },
+                backup_warning: Some(warning.to_owned()),
+            });
+        history.poll(&native.state.controller);
+        let status = settings::text(history.control(2325));
+        assert_eq!(history.take_applied_policy(), (!stale).then_some(options));
+        assert_eq!(status.contains(warning), !stale);
+        assert_eq!(status.contains("删除 2 条"), !stale);
+    }
+    assert_eq!(history.policy().unwrap(), (30, 80));
+}
+
 #[test]
 fn native_query_results_preserve_hidden_views_and_cached_coordinates() {
     let mut native = super::super::tests::NativeState::new();

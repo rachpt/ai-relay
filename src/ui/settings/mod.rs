@@ -1,11 +1,15 @@
 //! 设置页状态、控件句柄和公共文本/确认辅助。
 //! 控件创建在 `panel`，草稿解析在 `draft`，命令和事件分别在 `commands`/`events`。
 use super::*;
-use crate::config::{Config, ThemeMode};
+use crate::{
+    app::controller::EventKind,
+    config::{Config, ThemeMode},
+};
 
 mod commands;
 mod draft;
 mod events;
+mod lan;
 mod layout;
 mod numeric;
 mod panel;
@@ -48,6 +52,7 @@ const CATEGORY: u32 = 2039;
 const LOG_SETTINGS: u32 = 2062;
 const AUTO_START: u32 = 2065;
 const KEY_VISIBILITY: u32 = 2066;
+const FORGET_LAN: u32 = 2067;
 
 #[derive(Default)]
 pub(super) struct Settings {
@@ -68,10 +73,14 @@ pub(super) struct Settings {
     auto_start: HWND,
     directory: HWND,
     scope: Option<std::path::PathBuf>,
+    lan_remembered: bool,
     usage: HWND,
     usage_text: String,
     pending_usage: Option<String>,
     config: Option<Config>,
+    // 加载损坏文件后仅保留上次基线用于草稿比较，不允许据此启动、保存或显示密钥。
+    invalidated: bool,
+    applied_logging: Option<crate::config::LoggingConfig>,
     locked: bool,
     busy: bool,
     running: bool,
@@ -79,7 +88,7 @@ pub(super) struct Settings {
     login: HWND,
     login_status: HWND,
     file_task: Option<std::sync::mpsc::Receiver<super::files::Result>>,
-    action_busy: bool,
+    pending_action: Option<EventKind>,
     modal: bool,
     category: HWND,
     groups: Vec<(HWND, usize)>,
@@ -87,6 +96,7 @@ pub(super) struct Settings {
     page: usize,
     actual_login: Option<bool>,
     status_requested: bool,
+    status_in_flight: bool,
 }
 
 pub(super) fn set_text(hwnd: HWND, text: &str) {
@@ -128,7 +138,7 @@ pub(super) fn confirm(hwnd: HWND, message: &str) -> bool {
 
 impl Settings {
     pub fn has_config(&self) -> bool {
-        self.config.is_some()
+        !self.invalidated && self.config.is_some()
     }
     pub fn scope(&self) -> Option<&std::path::PathBuf> {
         self.scope.as_ref()
@@ -147,28 +157,25 @@ impl Settings {
         self.locked
             && self.scope.is_some()
             && !self.busy
-            && !self.action_busy
+            && self.pending_action.is_none()
             && self.file_task.is_none()
     }
+    pub fn autostart_pending(&self) -> bool {
+        self.pending_action == Some(EventKind::Autostart)
+    }
     pub fn overview_available(&self) -> bool {
-        !self.busy && !self.action_busy && self.file_task.is_none() && self.config.is_some()
+        !self.busy && self.pending_action.is_none() && self.file_task.is_none() && self.has_config()
     }
     pub fn sync_overview(&self, tabs: &tabs::Tabs) {
         // SAFETY: Live UI-owned buttons, matching the settings commands' availability.
         unsafe {
             EnableWindow(
                 tabs.start,
-                i32::from(
-                    !self.busy
-                        && !self.action_busy
-                        && self.file_task.is_none()
-                        && !self.running
-                        && self.config.is_some(),
-                ),
+                i32::from(self.overview_available() && !self.running),
             );
             EnableWindow(
                 tabs.stop,
-                i32::from(!self.busy && !self.action_busy && self.running),
+                i32::from(!self.busy && self.pending_action.is_none() && self.running),
             );
         }
     }
@@ -179,9 +186,17 @@ impl Settings {
         }
     }
     pub fn sync_logging(&mut self, logging: crate::config::LoggingConfig) {
-        if let Some(config) = &mut self.config {
-            config.logging = logging;
-        }
+        // Applying log options changes the worker, not the saved configuration.
+        self.applied_logging = self
+            .config
+            .as_ref()
+            .filter(|saved| saved.logging != logging)
+            .map(|_| logging);
+    }
+    pub(super) fn has_unsaved_changes(&self, logs: &logs::Logs) -> bool {
+        self.config.as_ref().is_some_and(|saved| {
+            self.draft().as_ref() != Ok(saved) || logs.options_changed(&saved.logging)
+        })
     }
     pub fn exit_wait_secs(&self) -> u64 {
         // Includes controller shutdown/log flush overhead; an extreme imported grace is bounded.
@@ -192,10 +207,10 @@ impl Settings {
             })
             .clamp(36, 3600)
     }
-    fn file(&mut self, task: super::files::Task) {
+    fn file(&mut self, task: super::files::Task, status: HWND) {
         match super::files::spawn(task) {
             Ok(receiver) => self.file_task = Some(receiver),
-            Err(error) => set_text(self.directory, &error),
+            Err(error) => set_text(status, &error),
         }
         self.enable();
     }

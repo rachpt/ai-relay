@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
+use rusqlite::{Connection, OptionalExtension, Statement, params, params_from_iter, types::Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn validate(q: &Query, paged: bool) -> Result<()> {
@@ -64,23 +64,28 @@ fn detail_token(sort: DetailSort) -> Option<TokenField> {
         _ => None,
     }
 }
-pub(super) fn reset_detail_order(c: &Connection, sort: DetailSort) -> Result<()> {
-    if detail_token(sort).is_some() {
-        c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS history_detail_order(request_id TEXT PRIMARY KEY,token TEXT); DELETE FROM temp.history_detail_order;")?;
-    }
-    Ok(())
+struct DetailOrder<'a> {
+    field: TokenField,
+    insert: Statement<'a>,
 }
-fn add_detail_order(c: &Connection, sort: DetailSort, record: &RequestRecord) -> Result<()> {
-    if let Some(field) = detail_token(sort) {
-        c.execute(
-            "INSERT INTO temp.history_detail_order VALUES (?,?)",
-            params![
-                record.request_id.as_str(),
-                token_key(usage_values(&record.report.usage)[field.index()])
-            ],
-        )?;
+impl<'a> DetailOrder<'a> {
+    fn prepare(c: &'a Connection, sort: DetailSort) -> Result<Option<Self>> {
+        let Some(field) = detail_token(sort) else {
+            return Ok(None);
+        };
+        c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS history_detail_order(request_id TEXT PRIMARY KEY,token TEXT) WITHOUT ROWID; DELETE FROM temp.history_detail_order;")?;
+        Ok(Some(Self {
+            field,
+            insert: c.prepare("INSERT INTO temp.history_detail_order VALUES (?,?)")?,
+        }))
     }
-    Ok(())
+    fn add(&mut self, record: &RequestRecord) -> Result<()> {
+        self.insert.execute(params![
+            record.request_id.as_str(),
+            token_key(usage_values(&record.report.usage)[self.field.index()])
+        ])?;
+        Ok(())
+    }
 }
 pub(super) fn prepare_detail_order(
     c: &Connection,
@@ -90,13 +95,12 @@ pub(super) fn prepare_detail_order(
     budget: &reader::Budget,
 ) -> Result<()> {
     budget.check()?;
-    reset_detail_order(c, q.detail_sort)?;
-    if detail_token(q.detail_sort).is_some() {
+    if let Some(mut order) = DetailOrder::prepare(c, q.detail_sort)? {
         let mut stmt = c.prepare(&format!("SELECT * FROM records WHERE {filter}"))?;
         let mut rows = stmt.query(params_from_iter(values))?;
         while let Some(row) = rows.next()? {
             budget.check()?;
-            add_detail_order(c, q.detail_sort, &db::decode(row)?)?;
+            order.add(&db::decode(row)?)?;
         }
     }
     Ok(())
@@ -198,34 +202,53 @@ fn decode_summary(text: &str) -> Result<Summary> {
         coverage: s.coverage,
     })
 }
-fn add_group(c: &Connection, q: &Query, record: &RequestRecord) -> Result<()> {
-    let keys =
-        serde_json::to_string(&group_keys(q, record)?).map_err(|_| Error::Invalid("group keys"))?;
-    let previous: Option<(String, i64, i64)> = c
-        .query_row(
-            "SELECT summary,first_ms,last_ms FROM temp.history_query_groups WHERE keys=?",
-            [&keys],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let (mut summary, first, last) = match previous {
-        Some((summary, first, last)) => (
-            decode_summary(&summary)?,
-            first.min(record.started_ms),
-            last.max(record.started_ms),
-        ),
-        None => (Summary::default(), record.started_ms, record.started_ms),
-    };
-    db::add(&mut summary, record);
-    let token = match q.group_sort {
-        GroupSort::TokensAsc(field) | GroupSort::TokensDesc(field) => {
-            token_key(usage_values(&summary.tokens)[field.index()])
+struct GroupWriter<'a> {
+    read: Statement<'a>,
+    write: Statement<'a>,
+}
+impl<'a> GroupWriter<'a> {
+    fn prepare(c: &'a Connection, q: &Query) -> Result<Option<Self>> {
+        if q.group_by.is_empty() {
+            return Ok(None);
         }
-        _ => None,
-    };
-    c.execute("INSERT INTO temp.history_query_groups VALUES (?,?,?,?,?,?) ON CONFLICT(keys) DO UPDATE SET summary=excluded.summary,first_ms=excluded.first_ms,last_ms=excluded.last_ms,requests=excluded.requests,token=excluded.token",
-        params![keys, encode_summary(&summary)?, first, last, i64::try_from(summary.requests).map_err(|_| Error::Invalid("group request count"))?, token])?;
-    Ok(())
+        c.execute_batch("CREATE TEMP TABLE IF NOT EXISTS history_query_groups(keys TEXT PRIMARY KEY,summary TEXT NOT NULL,first_ms INTEGER NOT NULL,last_ms INTEGER NOT NULL,requests INTEGER NOT NULL,token TEXT) WITHOUT ROWID; DELETE FROM temp.history_query_groups;")?;
+        Ok(Some(Self {
+            read: c.prepare("SELECT summary,first_ms,last_ms FROM temp.history_query_groups WHERE keys=?")?,
+            write: c.prepare("INSERT INTO temp.history_query_groups VALUES (?,?,?,?,?,?) ON CONFLICT(keys) DO UPDATE SET summary=excluded.summary,first_ms=excluded.first_ms,last_ms=excluded.last_ms,requests=excluded.requests,token=excluded.token")?,
+        }))
+    }
+    fn add(&mut self, q: &Query, record: &RequestRecord) -> Result<()> {
+        let keys = serde_json::to_string(&group_keys(q, record)?)
+            .map_err(|_| Error::Invalid("group keys"))?;
+        let previous: Option<(String, i64, i64)> = self
+            .read
+            .query_row([&keys], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        let (mut summary, first, last) = match previous {
+            Some((summary, first, last)) => (
+                decode_summary(&summary)?,
+                first.min(record.started_ms),
+                last.max(record.started_ms),
+            ),
+            None => (Summary::default(), record.started_ms, record.started_ms),
+        };
+        db::add(&mut summary, record);
+        let token = match q.group_sort {
+            GroupSort::TokensAsc(field) | GroupSort::TokensDesc(field) => {
+                token_key(usage_values(&summary.tokens)[field.index()])
+            }
+            _ => None,
+        };
+        self.write.execute(params![
+            keys,
+            encode_summary(&summary)?,
+            first,
+            last,
+            i64::try_from(summary.requests).map_err(|_| Error::Invalid("group request count"))?,
+            token
+        ])?;
+        Ok(())
+    }
 }
 fn groups(c: &Connection, q: &Query) -> Result<Vec<Group>> {
     if q.group_by.is_empty() {
@@ -308,14 +331,12 @@ pub(super) fn run(c: &mut Connection, q: Query, budget: &reader::Budget) -> Resu
     let tx = c.transaction()?;
     // Establish the main WAL snapshot before writing connection-local TEMP.
     tx.query_row("SELECT count(*) FROM records", [], |r| r.get::<_, i64>(0))?;
-    reset_detail_order(&tx, q.detail_sort)?;
-    if !q.group_by.is_empty() {
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS history_query_groups(keys TEXT PRIMARY KEY,summary TEXT NOT NULL,first_ms INTEGER NOT NULL,last_ms INTEGER NOT NULL,requests INTEGER NOT NULL,token TEXT); DELETE FROM temp.history_query_groups;")?;
-    }
     let mut total = Summary::default();
     let mut trend = BTreeMap::<i64, TrendPoint>::new();
     let mut trend_truncated = false;
     {
+        let mut groups = GroupWriter::prepare(&tx, &q)?;
+        let mut order = DetailOrder::prepare(&tx, q.detail_sort)?;
         let mut stmt = tx.prepare(&format!(
             "SELECT * FROM records WHERE {filter} ORDER BY started_ms,request_id"
         ))?;
@@ -324,9 +345,11 @@ pub(super) fn run(c: &mut Connection, q: Query, budget: &reader::Budget) -> Resu
             budget.check()?;
             let record = db::decode(row)?;
             db::add(&mut total, &record);
-            add_detail_order(&tx, q.detail_sort, &record)?;
-            if !q.group_by.is_empty() {
-                add_group(&tx, &q, &record)?;
+            if let Some(order) = &mut order {
+                order.add(&record)?;
+            }
+            if let Some(groups) = &mut groups {
+                groups.add(&q, &record)?;
             }
             let bucket = calendar::bucket(record.started_ms, q.trend_granularity, q.time_zone)?;
             if !trend.contains_key(&bucket.bucket_start_ms) && trend.len() == 366 {

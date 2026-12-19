@@ -21,6 +21,7 @@ fn config(addr: SocketAddr) -> Config {
     c.network.connect_timeout_secs = 1;
     c.network.response_header_timeout_secs = 1;
     c.network.response_body_idle_timeout_secs = 1;
+    c.network.tunnel_idle_timeout_secs = 1;
     c.network.shutdown_grace_secs = 1;
     c
 }
@@ -286,6 +287,8 @@ async fn connect_idle_limit_cancellation_and_bounded_shutdown() {
         c.proxy.connect_allowed_ports = vec![addr.port()];
         c.network.max_active_requests = 1;
         if mode == "shutdown" {
+            c.network.tunnel_idle_timeout_secs = 0;
+        } else {
             c.network.response_body_idle_timeout_secs = 0;
         }
         let p = start(c).await;
@@ -304,6 +307,17 @@ async fn connect_idle_limit_cancellation_and_bounded_shutdown() {
         if mode == "cancel" {
             drop(client);
         } else if mode == "shutdown" {
+            // A disabled tunnel timer must survive the HTTP body idle deadline.
+            sleep(Duration::from_millis(1300)).await;
+            assert_eq!(metrics.snapshot().active_tunnels, 1);
+            remote.write_all(b"x").await.unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), client.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                b'x'
+            );
             timeout(Duration::from_secs(3), p.shutdown())
                 .await
                 .unwrap()
@@ -486,7 +500,7 @@ async fn connect_ipv6_streams_large_bidirectional_payload_with_backpressure() {
     let addr = upstream.local_addr().unwrap();
     let mut c = config(addr);
     c.proxy.connect_allowed_ports = vec![addr.port()];
-    c.network.response_body_idle_timeout_secs = 5;
+    c.network.tunnel_idle_timeout_secs = 5;
     let p = start(c).await;
     let metrics = p.metrics();
     let mock = tokio::spawn(async move {
@@ -578,7 +592,7 @@ fn connect_terminal_access_logs_are_once_and_never_contain_opaque_payload() {
             let mut c = config(addr);
             c.proxy.connect_allowed_ports = vec![addr.port()];
             if mode == "shutdown" {
-                c.network.response_body_idle_timeout_secs = 0;
+                c.network.tunnel_idle_timeout_secs = 0;
             }
             let reserved = listener().await;
             c.listen.port = reserved.local_addr().unwrap().port();

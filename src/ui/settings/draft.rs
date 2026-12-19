@@ -49,8 +49,17 @@ pub(super) fn field_value(
 }
 
 impl Settings {
+    pub(super) fn draft_for_save(&self, logs: &logs::Logs) -> Result<Config, String> {
+        let draft = self.draft()?;
+        logs.check_options_for_save(&draft.logging)?;
+        Ok(draft)
+    }
+
     pub(super) fn draft(&self) -> Result<Config, String> {
         let mut config = self.config.clone().ok_or("配置未加载，不能操作。")?;
+        if let Some(logging) = &self.applied_logging {
+            config.logging = logging.clone();
+        }
         config.ui.theme = self.theme_mode();
         config.upstream.url = text(self.url).trim().to_owned();
         config.listen.address = text(self.ip)

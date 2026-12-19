@@ -210,9 +210,9 @@ public static class ModernNative {
         int dy=offset+Scale(44,dpi);
         return new StatusBarNative.Rect { Left=bounds.Left,Top=bounds.Top+dy,Right=bounds.Right,Bottom=bounds.Bottom+dy };
     }
-    // fullControl is the complete HWND rect in HOST-client coordinates. Use
-    // the measured client width AFTER scrollbar visibility settles, not the
-    // main window/host outer width or an intersection with its clipping area.
+    // Use the complete HWND rect and its owning client width: the viewport
+    // AFTER scrollbar visibility settles for page content, the main client
+    // for fixed navigation. Never use the outer width or a clipped rectangle.
     public static RightMarginProof PageRightMargin(int hostClientWidth,StatusBarNative.Rect fullControl,uint dpi) {
         if(hostClientWidth<1 || dpi==0) throw new ArgumentException("Invalid host-client width/DPI");
         int margin=Scale(24,dpi);
@@ -250,38 +250,36 @@ public static class ModernNative {
         var regression=PageRightMargin(983,new StatusBarNative.Rect { Left=24,Top=60,Right=976,Bottom=94 },96);
         if(regression.Failure==null || regression.ExpectedRight!=959)
             throw new Exception("976-vs-959 scrollbar-width regression was not detected");
+        var tab=new StatusBarNative.Rect { Left=244,Top=0,Right=976,Bottom=44 };
+        if(PageRightMargin(1000,tab,96).Failure!=null) throw new Exception("Main-client navigation width rejected");
+        tab.Right=959;
+        if(PageRightMargin(1000,tab,96).Failure==null) throw new Exception("Navigation followed the viewport scrollbar");
     }
-    // The segmented tracks keep their own exact caps. Other field types have
-    // explicit contracts below, never a blanket right-margin exemption.
-    public static SegmentWidthProof SettingsSegmentWidth(int id,int hostClientWidth,StatusBarNative.Rect fullControl,uint dpi) {
-        if(hostClientWidth<1 || dpi==0) throw new ArgumentException("Invalid host-client width/DPI");
-        int leftDip,maxDip;
-        if(id==2039) { leftDip=24; maxDip=864; }
-        else if(id==2030) { leftDip=180; maxDip=456; }
+    // Use the complete document rectangle: scrolling changes host-relative Y,
+    // not the segment's row, height or left-aligned form cap.
+    public static SegmentWidthProof SettingsSegmentWidth(int id,int hostClientWidth,StatusBarNative.Rect document,uint dpi) {
+        int leftDip,topDip,maxDip;
+        if(id==2039) { leftDip=24; topDip=56; maxDip=688; }
+        else if(id==2030) { leftDip=136; topDip=100; maxDip=456; }
         else throw new ArgumentException("Only settings segments 2039/2030 have bounded widths");
-        int left=Scale(leftDip,dpi),margin=Scale(24,dpi);
-        int available=Math.Max(1,Math.Max(1,hostClientWidth-2*margin)-Scale(leftDip-24,dpi));
-        int width=Math.Min(available,Scale(maxDip,dpi));
-        var proof=new SegmentWidthProof { ID=id,HostClientWidth=hostClientWidth,Left=fullControl.Left,ExpectedLeft=left,
-            Width=fullControl.Width,ExpectedWidth=width,Right=fullControl.Right,ExpectedRight=left+width,MaxWidthDIP=maxDip };
-        if(fullControl.Width<=0 || fullControl.Height<=0)
-            proof.Failure="Missing complete settings-segment rectangle";
-        else if(Math.Abs((long)proof.Left-proof.ExpectedLeft)>1 || Math.Abs((long)proof.Width-proof.ExpectedWidth)>1 ||
-            Math.Abs((long)proof.Right-proof.ExpectedRight)>1)
-            proof.Failure="Settings segment must retain its left anchor and exact min(available, DPI cap) width +/-1px: ID="+id+
-                ", left="+proof.Left+", expectedLeft="+proof.ExpectedLeft+", width="+proof.Width+", expectedWidth="+proof.ExpectedWidth+
-                ", right="+proof.Right+", expectedRight="+proof.ExpectedRight+", hostClientWidth="+hostClientWidth;
-        return proof;
+        int left=Scale(leftDip,dpi),top=Scale(topDip,dpi);
+        int width=Math.Min(Math.Max(1,SettingsFormRight(hostClientWidth,dpi)-left),Scale(maxDip,dpi));
+        var expected=new StatusBarNative.Rect { Left=left,Top=top,Right=left+width,Bottom=top+Scale(32,dpi) };
+        return new SegmentWidthProof { ID=id,HostClientWidth=hostClientWidth,Left=document.Left,ExpectedLeft=left,
+            Width=document.Width,ExpectedWidth=width,Right=document.Right,ExpectedRight=expected.Right,MaxWidthDIP=maxDip,
+            Failure=SettingsGeometry("segment-"+id,document,expected,true).Failure };
     }
     static void ValidateSettingsSegmentWidths() {
-        foreach(uint dpi in new uint[]{96,120,144,192}) {
+        foreach(uint dpi in new uint[]{96,120,144,168,192}) {
             foreach(int id in new int[]{2039,2030}) {
-                int left=Scale(id==2039?24:180,dpi),cap=Scale(id==2039?864:456,dpi),margin=Scale(24,dpi);
-                foreach(int width in new int[]{624,659,660,661,744,911,912,913,983,1000,1488,744}) {
+                int left=Scale(id==2039?24:136,dpi),top=Scale(id==2039?56:100,dpi);
+                int cap=Scale(id==2039?688:456,dpi),margin=Scale(24,dpi);
+                // Host widths around 568/688 DIP of content, before and after a scrollbar.
+                foreach(int width in new int[]{576,615,616,617,624,735,736,737,744,983,1000,1488,744}) {
                     foreach(int scrollbar in new int[]{0,17}) {
                         int hostWidth=Scale(width,dpi)-Scale(scrollbar,dpi);
-                        var full=new StatusBarNative.Rect { Left=left,Top=-Scale(60,dpi),
-                            Right=Math.Min(hostWidth-margin,left+cap),Bottom=Scale(80,dpi) };
+                        var full=new StatusBarNative.Rect { Left=left,Top=top,
+                            Right=Math.Min(hostWidth-margin,left+cap),Bottom=top+Scale(32,dpi) };
                         var valid=SettingsSegmentWidth(id,hostWidth,full,dpi);
                         if(valid.Failure!=null || valid.ExpectedRight!=full.Right)
                             throw new Exception("Exact anchored settings segment width rejected");
@@ -297,6 +295,12 @@ public static class ModernNative {
                             var shifted=full; shifted.Left+=drift; shifted.Right+=drift;
                             if(SettingsSegmentWidth(id,hostWidth,shifted,dpi).Failure==null)
                                 throw new Exception("Centered/shifted settings segment was accepted");
+                            shifted=full; shifted.Top+=drift; shifted.Bottom+=drift;
+                            if(SettingsSegmentWidth(id,hostWidth,shifted,dpi).Failure==null)
+                                throw new Exception("Stale settings segment row was accepted");
+                            stale=full; stale.Bottom+=drift;
+                            if(SettingsSegmentWidth(id,hostWidth,stale,dpi).Failure==null)
+                                throw new Exception("Wrong settings segment height was accepted");
                         }
                         // Native scrollbar transitions can cross the cap threshold.
                         foreach(int delta in new int[]{-Scale(17,dpi),Scale(17,dpi)}) {
@@ -311,10 +315,13 @@ public static class ModernNative {
                 }
             }
         }
-        var category=SettingsSegmentWidth(2039,983,new StatusBarNative.Rect { Left=24,Top=60,Right=888,Bottom=94 },96);
-        var theme=SettingsSegmentWidth(2030,983,new StatusBarNative.Rect { Left=180,Top=118,Right=636,Bottom=150 },96);
-        if(category.Failure!=null || category.ExpectedWidth!=864 || theme.Failure!=null || theme.ExpectedWidth!=456)
-            throw new Exception("864/456-DIP settings cap regression");
+        var category=SettingsSegmentWidth(2039,983,new StatusBarNative.Rect { Left=24,Top=56,Right=712,Bottom=88 },96);
+        var theme=SettingsSegmentWidth(2030,983,new StatusBarNative.Rect { Left=136,Top=100,Right=592,Bottom=132 },96);
+        if(category.Failure!=null || category.ExpectedWidth!=688 || theme.Failure!=null || theme.ExpectedWidth!=456)
+            throw new Exception("688/456-DIP settings cap regression");
+        if(SettingsSegmentWidth(2039,983,new StatusBarNative.Rect { Left=24,Top=56,Right=888,Bottom=88 },96).Failure==null ||
+           SettingsSegmentWidth(2030,983,new StatusBarNative.Rect { Left=180,Top=100,Right=636,Bottom=132 },96).Failure==null)
+            throw new Exception("Legacy settings segment cap/anchor was accepted");
         bool rejected=false;
         try { SettingsSegmentWidth(2010,983,new StatusBarNative.Rect(),96); }
         catch(ArgumentException) { rejected=true; }
@@ -322,28 +329,32 @@ public static class ModernNative {
     }
     public static int SettingsContentWidth(int hostClientWidth,uint dpi) {
         if(hostClientWidth<1 || dpi==0) throw new ArgumentException("Invalid settings host-client width/DPI");
-        return Math.Max(1,hostClientWidth-2*Scale(24,dpi));
+        return Math.Min(Math.Max(1,hostClientWidth-2*Scale(24,dpi)),Scale(688,dpi));
+    }
+    static int SettingsFormRight(int hostClientWidth,uint dpi) {
+        return Scale(24,dpi)+SettingsContentWidth(hostClientWidth,dpi);
     }
     public static int SettingsContentDip(int hostClientWidth,uint dpi) {
-        return (int)((SettingsContentWidth(hostClientWidth,dpi)*96L+dpi/2)/dpi);
+        // Largest DIP whose scaled width fits, not nearest DIP (1375px at 192 DPI is still narrow).
+        return (int)((SettingsContentWidth(hostClientWidth,dpi)*96L+47)/dpi);
     }
     public static int SettingsActionsY(int category,int contentWidthDip) {
         if(category<0 || category>5 || contentWidthDip<1) throw new ArgumentException("Invalid settings category/content width");
-        return category==3?(contentWidthDip>=680?444:708):new int[]{358,432,656,0,610,552}[category];
+        return new int[]{contentWidthDip<528?288:260,318,450,contentWidthDip>=680?362:614,contentWidthDip>=688?470:546,418}[category];
     }
     public static int SettingsDocumentBottom(int category,int hostClientWidth,uint dpi) {
         int dip=SettingsContentDip(hostClientWidth,dpi);
-        return Scale(SettingsActionsY(category,dip)-48+(dip<688?76:32),dpi);
+        return Scale(SettingsActionsY(category,dip)+(dip<688?44:0),dpi)+Scale(32,dpi);
     }
     public static StatusBarNative.Rect SettingsActionBounds(int category,int id,int hostClientWidth,uint dpi) {
         int index=Array.IndexOf(new int[]{2001,2002,2003,2004},id);
         if(index<0) throw new ArgumentException("Only settings actions 2001..2004 have action geometry");
-        int content=SettingsContentWidth(hostClientWidth,dpi),dip=SettingsContentDip(hostClientWidth,dpi);
+        int dip=SettingsContentDip(hostClientWidth,dpi);
         bool narrow=dip<688;
-        int x=narrow?24+index%2*212:new int[]{24,188,400,564}[index];
-        int y=SettingsActionsY(category,dip)-48+(narrow?index/2*44:0);
-        int width=Math.Min(Scale(narrow?196:(id==2002?196:148),dpi),Math.Max(1,content-Scale(x-24,dpi)));
-        return new StatusBarNative.Rect { Left=Scale(x,dpi),Top=Scale(y,dpi),Right=Scale(x,dpi)+width,Bottom=Scale(y,dpi)+Scale(32,dpi) };
+        int left=Scale(narrow?24+index%2*212:new int[]{24,188,400,564}[index],dpi);
+        int top=Scale(SettingsActionsY(category,dip)+(narrow?index/2*44:0),dpi);
+        int width=Math.Min(Scale(narrow?196:(id==2002?196:148),dpi),Math.Max(1,SettingsFormRight(hostClientWidth,dpi)-left));
+        return new StatusBarNative.Rect { Left=left,Top=top,Right=left+width,Bottom=top+Scale(32,dpi) };
     }
     public static StatusBarNative.Rect SettingsNetworkBounds(int id,int hostClientWidth,uint dpi) {
         int index=id-2050;
@@ -351,7 +362,7 @@ public static class ModernNative {
         int content=SettingsContentWidth(hostClientWidth,dpi),columns=SettingsContentDip(hostClientWidth,dpi)>=680?2:1;
         int columnWidth=Math.Max(1,Math.Min(Scale(400,dpi),(content-Scale(24,dpi)*(columns-1))/columns));
         int left=Scale(24,dpi)+index%columns*(columnWidth+Scale(24,dpi));
-        int top=Scale(112+index/columns*88,dpi)+Scale(28,dpi);
+        int top=Scale(100+index/columns*84,dpi)+Scale(24,dpi);
         return new StatusBarNative.Rect { Left=left,Top=top,Right=left+Math.Min(Scale(148,dpi),columnWidth),Bottom=top+Scale(30,dpi) };
     }
     static SettingsGeometryProof SettingsGeometry(string name,StatusBarNative.Rect actual,StatusBarNative.Rect expected,bool vertical) {
@@ -369,23 +380,26 @@ public static class ModernNative {
         return SettingsGeometry("network-"+id,actual,SettingsNetworkBounds(id,hostClientWidth,dpi),true);
     }
     public static SettingsGeometryProof SettingsFieldWidth(string field,int hostClientWidth,StatusBarNative.Rect actual,uint dpi) {
-        int content=SettingsContentWidth(hostClientWidth,dpi),left=Scale(180,dpi);
-        int available=Math.Max(1,content-Scale(156,dpi)),width;
-        int ipWidth=Math.Min(Scale(256,dpi),Math.Max(1,available-Scale(172,dpi)));
+        int right=SettingsFormRight(hostClientWidth,dpi),left=Scale(136,dpi);
+        int available=Math.Max(1,right-left),width;
+        int beforePort=Scale(8,dpi)+Scale(32,dpi)+Scale(4,dpi),portWidth=Scale(64,dpi);
+        int afterPort=SettingsContentDip(hostClientWidth,dpi)<528?0:Scale(8,dpi)+Scale(204,dpi);
+        int ipWidth=Math.Min(Scale(256,dpi),Math.Max(1,available-beforePort-portWidth-afterPort));
         int buttonWidth=Math.Min(Scale(148,dpi),available/2);
         switch(field) {
             case "url": width=available; break;
             case "ip": width=ipWidth; break;
             case "port":
-                left+=ipWidth+Scale(16,dpi)+Scale(48,dpi);
-                width=Math.Min(Scale(108,dpi),Math.Max(1,content-(left-Scale(24,dpi)))); break;
+                left+=ipWidth+beforePort;
+                width=Math.Min(portWidth,Math.Max(1,right-left)); break;
             case "key": width=Math.Max(1,available-buttonWidth-Scale(8,dpi)); break;
             case "key-visibility": left+=available-buttonWidth; width=Math.Max(1,buttonWidth); break;
             case "injection": case "storage": width=Math.Min(Scale(320,dpi),available); break;
             case "secrets": width=Math.Min(Scale(440,dpi),available); break;
-            case "whitelist": case "client-token": case "origins":
-                left=Scale(280,dpi); width=Math.Max(1,content-Scale(256,dpi)); break;
-            case "connect-ports": left=Scale(280,dpi); width=Math.Min(Scale(220,dpi),Math.Max(1,content-Scale(256,dpi))); break;
+            case "whitelist": case "client-token": case "origins": case "connect-ports":
+                left=Scale(248,dpi); width=Math.Max(1,right-left);
+                if(field=="connect-ports") width=Math.Min(Scale(220,dpi),width);
+                break;
             default: throw new ArgumentException("Unknown settings field width contract: "+field);
         }
         var expected=new StatusBarNative.Rect { Left=left,Right=left+width,Top=actual.Top,Bottom=actual.Bottom };
@@ -395,31 +409,46 @@ public static class ModernNative {
         // Literal 96-DPI contracts prevent a self-consistent but incorrect helper
         // from redefining caps/elastic inputs or the two responsive thresholds.
         string[] fields={"url","ip","port","key","key-visibility","injection","storage","secrets","whitelist","client-token","origins","connect-ports"};
-        int[] lefts={180,180,500,180,572,180,180,180,280,280,280,280};
-        int[] widths={540,256,108,384,148,320,320,440,440,440,440,220};
+        int[] lefts={136,136,436,136,564,136,136,136,248,248,248,248};
+        int[] widths={576,256,64,420,148,320,320,440,464,464,464,220};
+        int[] narrowLefts={136,136,276,136,404,136,136,136,248,248,248,248};
+        int[] narrowWidths={416,96,64,260,148,320,320,416,304,304,304,220};
         for(int i=0;i<fields.Length;i++) {
-            var actual=new StatusBarNative.Rect { Left=lefts[i],Top=112,Right=lefts[i]+widths[i],Bottom=142 };
+            var actual=new StatusBarNative.Rect { Left=lefts[i],Top=100,Right=lefts[i]+widths[i],Bottom=130 };
             if(SettingsFieldWidth(fields[i],744,actual,96).Failure!=null) throw new Exception("Literal settings width contract failed: "+fields[i]);
+            actual.Left=narrowLefts[i]; actual.Right=actual.Left+narrowWidths[i];
+            if(SettingsFieldWidth(fields[i],576,actual,96).Failure!=null) throw new Exception("528-DIP form width contract failed: "+fields[i]);
         }
+        var stretched=new StatusBarNative.Rect { Left=136,Top=100,Right=720,Bottom=130 };
+        if(SettingsFieldWidth("url",744,stretched,96).Failure==null || SettingsFieldWidth("storage",744,stretched,96).Failure==null)
+            throw new Exception("Host-wide URL or storage escaped the settings form cap");
         var oldStorage=new StatusBarNative.Rect { Left=180,Top=112,Right=720,Bottom=142 };
         if(SettingsFieldWidth("storage",744,oldStorage,96).Failure==null) throw new Exception("Legacy stretched storage dropdown was accepted");
-        foreach(int contentDip in new int[]{320,475,476,477,696,1440}) {
+        foreach(int contentDip in new int[]{320,431,432,433,696,1440}) {
             foreach(uint dpi in new uint[]{96,120,144,168,192}) {
-                int host=Scale(contentDip+48,dpi),left=Scale(180,dpi);
-                int available=SettingsContentWidth(host,dpi)-Scale(156,dpi);
-                var full=new StatusBarNative.Rect { Left=left,Top=60,Right=left+Math.Min(available,Scale(320,dpi)),Bottom=90 };
+                int host=Scale(contentDip+48,dpi),left=Scale(136,dpi);
+                int available=Scale(Math.Min(contentDip,688)-112,dpi);
+                var full=new StatusBarNative.Rect { Left=left,Top=100,Right=left+Math.Min(available,Scale(320,dpi)),Bottom=130 };
                 if(SettingsFieldWidth("storage",host,full,dpi).Failure!=null) throw new Exception("Storage min(available,320 DIP) cap boundary rejected");
                 var wrong=full; wrong.Right=left+(available<Scale(320,dpi)?Scale(320,dpi)+2:available+2);
                 if(SettingsFieldWidth("storage",host,wrong,dpi).Failure==null) throw new Exception("Overwide/cap-ignoring storage dropdown accepted");
             }
         }
         foreach(uint dpi in new uint[]{96,120,144,168,192}) {
-            foreach(int contentDip in new int[]{528,576,679,680,687,688,696,952,1440,696}) {
-                foreach(int scrollbar in new int[]{0,17}) {
-                    int host=Scale(contentDip+48,dpi)-Scale(scrollbar,dpi),dip=SettingsContentDip(host,dpi);
+            foreach(int contentDip in new int[]{480,527,528,529,551,552,553,576,679,680,681,687,688,689,696,952,1440,696}) {
+                // Include one physical pixel either side of the layout breakpoints.
+                // Derive the expected layout from pixels independently of the DIP inverse.
+                foreach(int offset in new int[]{0,Scale(17,dpi),-1,1}) {
+                    int host=Scale(contentDip+48,dpi)-offset;
+                    int form=Math.Min(Scale(contentDip,dpi)-offset,Scale(688,dpi));
+                    int dip=SettingsContentDip(host,dpi);
+                    if(SettingsContentWidth(host,dpi)!=form || Scale(dip,dpi)>form || Scale(dip+1,dpi)<=form)
+                        throw new Exception("Stale form width or incorrect last fitting DIP: host="+host+", dpi="+dpi);
+                    bool narrow=form<Scale(688,dpi),twoColumns=form>=Scale(680,dpi);
                     foreach(string field in fields) {
                         var seed=new StatusBarNative.Rect { Top=-Scale(60,dpi),Right=1,Bottom=Scale(80,dpi) };
                         var expected=SettingsFieldWidth(field,host,seed,dpi).Expected;
+                        if(field=="url" && expected.Right!=Scale(24,dpi)+form) throw new Exception("URL must end at the form edge");
                         foreach(int delta in new int[]{-1,0,1}) {
                             var rounded=expected; rounded.Right+=delta;
                             if(SettingsFieldWidth(field,host,rounded,dpi).Failure!=null) throw new Exception("Settings field one-pixel tolerance rejected");
@@ -432,20 +461,20 @@ public static class ModernNative {
                         }
                     }
                     for(int category=0;category<6;category++) {
-                        int actions=new int[]{358,432,656,dip>=680?444:708,610,552}[category];
-                        int bottom=Scale(actions-16+(dip<688?44:0),dpi);
+                        int actions=new int[]{form<Scale(528,dpi)?288:260,318,450,twoColumns?362:614,narrow?546:470,418}[category];
+                        int bottom=Scale(actions+(narrow?44:0),dpi)+Scale(32,dpi);
                         if(SettingsDocumentBottom(category,host,dpi)!=bottom) throw new Exception("Settings document/action extent contract failed");
                         int last=0;
                         for(int index=0;index<4;index++) {
-                            int id=2001+index,x=dip<688?24+index%2*212:new int[]{24,188,400,564}[index];
-                            int top=Scale(actions-48+(dip<688?index/2*44:0),dpi);
-                            int width=Scale(dip<688?196:(id==2002?196:148),dpi);
+                            int id=2001+index,x=narrow?24+index%2*212:new int[]{24,188,400,564}[index];
+                            int top=Scale(actions+(narrow?index/2*44:0),dpi);
+                            int width=Scale(narrow?196:(id==2002?196:148),dpi);
                             var expected=new StatusBarNative.Rect { Left=Scale(x,dpi),Top=top,Right=Scale(x,dpi)+width,Bottom=top+Scale(32,dpi) };
                             if(SettingsAction(category,id,host,expected,dpi).Failure!=null) throw new Exception("Settings responsive action geometry rejected");
                             last=Math.Max(last,expected.Bottom);
                             var stale=expected; stale.Top+=2; stale.Bottom+=2;
                             if(SettingsAction(category,id,host,stale,dpi).Failure==null) throw new Exception("Stale settings action Y accepted");
-                            if(dip<688 && index>=2) {
+                            if(narrow && index>=2) {
                                 stale=expected; stale.Top-=Scale(44,dpi); stale.Bottom-=Scale(44,dpi);
                                 if(SettingsAction(category,id,host,stale,dpi).Failure==null) throw new Exception("Legacy single-row actions accepted below 688 DIP");
                             }
@@ -453,8 +482,8 @@ public static class ModernNative {
                         if(Math.Abs(last-bottom)>1) throw new Exception("Settings document tail differs from final action row");
                     }
                     for(int index=0;index<6;index++) {
-                        int columns=dip>=680?2:1,column=Math.Max(1,Math.Min(Scale(400,dpi),(SettingsContentWidth(host,dpi)-Scale(24,dpi)*(columns-1))/columns));
-                        int left=Scale(24,dpi)+index%columns*(column+Scale(24,dpi)),top=Scale(112+index/columns*88,dpi)+Scale(28,dpi);
+                        int columns=twoColumns?2:1,column=Math.Max(1,Math.Min(Scale(400,dpi),(form-Scale(24,dpi)*(columns-1))/columns));
+                        int left=Scale(24,dpi)+index%columns*(column+Scale(24,dpi)),top=Scale(100+index/columns*84,dpi)+Scale(24,dpi);
                         var expected=new StatusBarNative.Rect { Left=left,Top=top,Right=left+Scale(148,dpi),Bottom=top+Scale(30,dpi) };
                         if(SettingsNetwork(2050+index,host,expected,dpi).Failure!=null) throw new Exception("Settings 680-DIP network grid contract rejected");
                         var stale=expected; stale.Top+=Scale(44,dpi); stale.Bottom+=Scale(44,dpi);
@@ -465,8 +494,9 @@ public static class ModernNative {
         }
         foreach(int dip in new int[]{528,679,680,687,688,696}) {
             int host=dip+48;
-            int expected=dip<680?736:(dip<688?472:428);
-            if(SettingsDocumentBottom(3,host,96)!=expected) throw new Exception("Network one/two-column and wrapped-action threshold regression");
+            int expected=dip<680?690:(dip<688?438:394);
+            if(SettingsDocumentBottom(3,host,96)!=expected || SettingsDocumentBottom(4,host,96)!=(dip<688?622:502))
+                throw new Exception("Network columns, storage reflow or wrapped-action threshold regression");
         }
         bool rejected=false;
         try { SettingsFieldWidth("unknown",744,new StatusBarNative.Rect(),96); } catch(ArgumentException) { rejected=true; }
@@ -646,18 +676,22 @@ public static class ModernNative {
                     }
                 }
             }
-            // Wide six-category bottoms, then wrapped rows (+44 DIP); the
-            // network one-column form is 736 DIP including its wrapped actions.
-            foreach(int documentBottomDip in new int[]{342,416,640,428,594,536,386,460,684,472,638,580,736}) {
+            // Six wide tails, six wrapped tails (storage also adds two 38-DIP
+            // rows), then the single-column network and wrapped port hint tails.
+            int[] bottoms={292,350,482,394,502,450,336,394,526,438,622,494,690,364};
+            for(int i=0;i<bottoms.Length;i++) {
+                int category=i==13?0:(i==12?3:i%6),contentDip=i<6?688:(i<12?680:(i==12?679:527));
+                int host=Scale(contentDip+48,dpi),documentBottom=SettingsDocumentBottom(category,host,dpi);
+                if(documentBottom!=Scale(bottoms[i]-32,dpi)+Scale(32,dpi)) throw new Exception("Incorrect settings category tail: "+category);
                 foreach(int height in new int[]{560,1000}) {
-                    int client=Scale(height,dpi),documentBottom=Scale(documentBottomDip,dpi);
-                    var clip=new StatusBarNative.Rect { Top=Scale(44,dpi),Right=Scale(744,dpi),Bottom=client-Scale(40,dpi) };
+                    int client=Scale(height,dpi);
+                    var clip=new StatusBarNative.Rect { Top=Scale(44,dpi),Right=host,Bottom=client-Scale(40,dpi) };
                     var footer=new StatusBarNative.Rect { Top=clip.Bottom,Right=clip.Right,Bottom=client };
                     int extent=Math.Max(clip.Height,documentBottom-Scale(44,dpi)+Scale(16,dpi));
                     var scroll=new ScrollInfo { Min=0,Max=extent-1,Page=(uint)clip.Height };
                     scroll.Position=scroll.Limit;
-                    var tail=new StatusBarNative.Rect { Left=Scale(24,dpi),Top=documentBottom-Scale(32,dpi)-scroll.Position,
-                        Right=Scale(172,dpi),Bottom=documentBottom-scroll.Position };
+                    var tail=SettingsActionBounds(category,contentDip<688?2003:2001,host,dpi);
+                    tail.Top-=scroll.Position; tail.Bottom-=scroll.Position;
                     var proof=PageTail(3,client,clip,footer,scroll,tail,documentBottom,dpi);
                     if(proof.Failure!=null || proof.StrictGap!=(scroll.Limit>0)) throw new Exception("Content-sized settings tail self-check failed: "+proof.Failure);
                     var phantom=scroll; phantom.Max+=Scale(28,dpi); phantom.Position=0;
@@ -779,7 +813,7 @@ public static class ModernNative {
             var sparse=InspectContrast(bitmap,arrow,3,3.0,2); var dense=InspectContrast(bitmap,arrow,3,3.0,1);
             if(sparse.InkSamples!=0 || dense.InkSamples<2 || dense.Contrast<3.0) throw new Exception("One-pixel chevron aliasing/dense contrast self-check failed");
         }
-        return "SCROLLINFO, full-tail 16-DIP padding/terminal-only checks, history status minimum/dynamic rows and 0/20/60-DIP extra extents (legacy 820 rejection, compatible zero-extra/session overload), exact Chinese ten-request status and six timezone/granularity mappings, content-sized settings/phantom extents, actual-host-client 24-DIP right margins (+/-1px, scrollbar show/hide and 976-vs-959 regressions), exact anchored 864/456-DIP settings segments plus typed 320/440/256/148/108/220-DIP caps and elastic URL/list/Key widths, 680-DIP network reflow and 688-DIP wrapped actions with exact six-category tails (stale/cap/anchor/row rejection), 96/120/144/168/192-DPI geometry, clip/document bounds, narrow metadata contract, padded arrow geometry and dense one-pixel chevron contrast";
+        return "SCROLLINFO, full-tail 16-DIP padding/terminal-only checks, history status minimum/dynamic rows and 0/20/60-DIP extra extents (legacy 820 rejection, compatible zero-extra/session overload), exact Chinese ten-request status and six timezone/granularity mappings, content-sized settings/phantom extents, actual-host-client 24-DIP right margins (+/-1px, scrollbar show/hide and 976-vs-959 regressions), anchored 688/456-DIP settings segments (32 DIP high), 320/440/256/148/64/220-DIP caps and form-relative URL/list/Key widths, 680-DIP network reflow and 688-DIP storage/action wrapping with exact six-category tails (stale/cap/anchor/row rejection), 96/120/144/168/192-DPI geometry, clip/document bounds, narrow metadata contract, padded arrow geometry and dense one-pixel chevron contrast";
     }
     public static StatusBarNative.Rect TabItem(IntPtr pinned,uint pid,IntPtr tab,int index) {
         StatusBarNative.CheckProcess(pinned,pid); ProxyUiSmoke.CheckOwner(tab,pid);
@@ -930,6 +964,7 @@ $usingPattern = '(?m)^using [^;\r\n]+;\r?$'
 $usings = @([regex]::Matches($joined,$usingPattern) | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique)
 $combined = ($usings -join "`n") + "`n" + [regex]::Replace($joined,$usingPattern,'')
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition $combined
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 $tokens=$null; $parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw 'PowerShell parser errors' }
@@ -1184,6 +1219,12 @@ function Assert-PageLayout([string]$Label,[ValidateSet('any','top','bottom')][st
         ([ProxyUiSmoke]::GetWindowLongW($hostWindow,-20) -band 0x10000) -eq 0 -or ([ProxyUiSmoke]::GetWindowLongW($hostWindow,-16) -band 0x02000000) -eq 0) {
         $uiFailures.Add("$Label fixed 44-DIP header / 40-DIP footer / clipping-host contract failed")
     }
+    # The fixed tab strip must not shrink when the document acquires a scrollbar.
+    $tabMargin=[ModernNative]::PageRightMargin($client.Width,$tabRect,$dpi)
+    if ($null -ne $tabMargin.Failure -or [Math]::Abs($tabRect.Left-[ModernNative]::Scale(244,$dpi)) -gt 1 -or
+        $tabRect.Top -ne 0 -or $tabRect.Height -ne [ModernNative]::Scale(44,$dpi)) {
+        $uiFailures.Add("$Label navigation must use the main client, not the scrolled viewport: tab=$tabRect client=$client host=$hostClient")
+    }
     if ($scroll.Position -lt $scroll.Min -or $scroll.Position -gt $scroll.Limit -or $scroll.Page -ne $hostClient.Height) { $uiFailures.Add("$Label native scroll range/page mismatch") }
     if (($Endpoint -eq 'top' -and $scroll.Position -ne $scroll.Min) -or ($Endpoint -eq 'bottom' -and $scroll.Position -ne $scroll.Limit)) {
         $uiFailures.Add("$Label requested $Endpoint endpoint not reached: position=$($scroll.Position), limit=$($scroll.Limit)")
@@ -1233,7 +1274,7 @@ function Assert-PageLayout([string]$Label,[ValidateSet('any','top','bottom')][st
             }
         }
         2 { $anchors=@{2200=324;2207=146;2224=208;2225=208;2226=244;2228=244} }
-        3 { $anchors=@{2039=60} }
+        3 { $anchors=@{2039=56;2030=100} }
     }
     $rects=[Collections.Generic.List[object]]::new()
     $documentBottom=$scroll.Max+1+[ModernNative]::Scale(44,$dpi)
@@ -1303,34 +1344,37 @@ function Assert-PageLayout([string]$Label,[ValidateSet('any','top','bottom')][st
         default { throw "$Label unknown active page $active" }
     }
     $tails=@($rects | Where-Object { $_.ID -in $tailIds })
-    $rightMarginIds=if ($active -eq 3) { @(0) } else { @($tailIds) }
-    $wideControls=@($rects | Where-Object { $_.ID -in $rightMarginIds })
-    if ($active -eq 3) {
-        # URL stays elastic even while hidden. The bounded storage dropdown has
-        # its own exact cap proof below, never a right-margin exemption.
-        $wideControls=@([pscustomobject]@{ ID=0; Handle=$settingsControls['url'] })
-    }
+    $rightMarginIds=@()
     $rightMargins=[Collections.Generic.List[object]]::new()
-    if ($wideControls.Count -ne 1) {
-        $uiFailures.Add("$Label expected exactly one stretched input/tail for right-margin IDs $($rightMarginIds -join ','); found $($wideControls.Count)")
-    }
-    foreach ($wide in $wideControls) {
-        # Independent of vertical position: assert at TOP/BOTTOM/cache even if
-        # an input or a tall result is vertically clipped. Never crop right.
-        $full=[StatusBarNative]::InParent($wide.Handle,$hostWindow,[uint32]$ownedPid)
-        $margin=[ModernNative]::PageRightMargin($hostClient.Width,$full,$dpi)
-        $rightMargins.Add([pscustomobject]@{ ID=$wide.ID; FullHostClientRect=$full; Proof=$margin })
-        if ($null -ne $margin.Failure) { $uiFailures.Add("$Label stretched control ID=$($wide.ID): $($margin.Failure)") }
+    if ($active -ne 3) {
+        # Non-settings tails, including the shared session editor, remain full width.
+        $rightMarginIds=@($tailIds)
+        $wideControls=@($rects | Where-Object { $_.ID -in $rightMarginIds })
+        if ($wideControls.Count -ne 1) {
+            $uiFailures.Add("$Label expected exactly one stretched input/tail for right-margin IDs $($rightMarginIds -join ','); found $($wideControls.Count)")
+        }
+        foreach ($wide in $wideControls) {
+            # Always use the complete HWND, even at a vertically clipped endpoint.
+            $full=[StatusBarNative]::InParent($wide.Handle,$hostWindow,[uint32]$ownedPid)
+            $margin=[ModernNative]::PageRightMargin($hostClient.Width,$full,$dpi)
+            $rightMargins.Add([pscustomobject]@{ ID=$wide.ID; FullHostClientRect=$full; Proof=$margin })
+            if ($null -ne $margin.Failure) { $uiFailures.Add("$Label stretched control ID=$($wide.ID): $($margin.Failure)") }
+            if ($wide.ID -eq 2020 -and [Math]::Abs($full.Left-[ModernNative]::Scale(24,$dpi)) -gt 1) {
+                $uiFailures.Add("$Label session editor lost its 24-DIP left margin")
+            }
+        }
     }
     $segmentWidths=[Collections.Generic.List[object]]::new()
     if ($active -eq 3) {
+        $formRight=$null
         $segmentIds=if ((Message 2039 0x147) -eq 5) { @(2039,2030) } else { @(2039) }
         foreach ($id in $segmentIds) {
             $segments=@($rects | Where-Object { $_.ID -eq $id })
             if ($segments.Count -ne 1) { $uiFailures.Add("$Label expected one visible settings segment ID=$id; found $($segments.Count)"); continue }
-            $full=[StatusBarNative]::InParent($segments[0].Handle,$hostWindow,[uint32]$ownedPid)
-            $width=[ModernNative]::SettingsSegmentWidth($id,$hostClient.Width,$full,$dpi)
-            $segmentWidths.Add([pscustomobject]@{ ID=$id; FullHostClientRect=$full; Proof=$width })
+            $doc=$segments[0].Document
+            if ($id -eq 2039) { $formRight=$doc.Right }
+            $width=[ModernNative]::SettingsSegmentWidth($id,$hostClient.Width,$doc,$dpi)
+            $segmentWidths.Add([pscustomobject]@{ ID=$id; FullHostClientRect=$segments[0].Viewport; Document=$doc; Proof=$width })
             if ($null -ne $width.Failure) { $uiFailures.Add("$Label settings segment ID=${id}: $($width.Failure)") }
         }
     }
@@ -1345,6 +1389,10 @@ function Assert-PageLayout([string]$Label,[ValidateSet('any','top','bottom')][st
             [ProxyUiSmoke]::CheckOwner($h,[uint32]$ownedPid)
             $full=[StatusBarNative]::InParent($h,$hostWindow,[uint32]$ownedPid)
             $proof=[ModernNative]::SettingsFieldWidth($field,$hostClient.Width,$full,$dpi)
+            # URL is laid out even while hidden; compare to both the computed and observed form edge.
+            if ($field -eq 'url' -and ($null -eq $formRight -or [Math]::Abs($full.Right-$formRight) -gt 1)) {
+                $uiFailures.Add("$Label URL must align with settings segment 2039: right=$($full.Right) formRight=$formRight")
+            }
             $fieldWidths.Add($proof)
             if ($null -ne $proof.Failure) { $uiFailures.Add("$Label $($proof.Failure)") }
         }
@@ -1386,7 +1434,7 @@ function Assert-PageLayout([string]$Label,[ValidateSet('any','top','bottom')][st
         $tailProof=[ModernNative]::PageTail([int]$active,$client.Height,$clip,$footerRect,$scroll,$tailFull,[int]$lastVisibleBottom,$dpi,[int]$historyStatusExtra)
         if ($null -ne $tailProof.Failure) { $uiFailures.Add("$Label tail ID=$($tail.ID): $($tailProof.Failure)") }
     }
-    Record "$Label viewport/document geometry (native closed combos; complete tail; strict elastic right margin; exact typed settings caps/actions)" @{ Page=$active; Endpoint=$Endpoint; DPI=$dpi; Host="$hostRect"; HostClient="$hostClient"; Clip="$clip"; Footer="$footerRect"; Scroll=$scroll; DocumentBottom=$documentBottom; SettingsDocumentBottom=$settingsBottom; HistoryMode=$historyMode; HistoryStatusExtraPhysical=$historyStatusExtra; HistoryGeometry=$historyGeometry; HistoryMeasurementScope='Complete status HWND only; actual-font text-fit measurement remains Rust in-process, not performed here'; TailIDs=@($tailIds); FullTail=$tailFull; TailProof=$tailProof; RightMarginIDs=@($rightMarginIds); RightMargins=$rightMargins.ToArray(); SegmentWidths=$segmentWidths.ToArray(); FieldWidths=$fieldWidths.ToArray(); Actions=$actionGeometry.ToArray(); Network=$networkGeometry.ToArray(); Children=$rects.ToArray() }
+    Record "$Label viewport/document geometry (native closed combos; complete tail; strict elastic right margin; exact typed settings caps/actions)" @{ Page=$active; Endpoint=$Endpoint; DPI=$dpi; Navigation="$tabRect"; NavigationMargin=$tabMargin; Host="$hostRect"; HostClient="$hostClient"; Clip="$clip"; Footer="$footerRect"; Scroll=$scroll; DocumentBottom=$documentBottom; SettingsDocumentBottom=$settingsBottom; HistoryMode=$historyMode; HistoryStatusExtraPhysical=$historyStatusExtra; HistoryGeometry=$historyGeometry; HistoryMeasurementScope='Complete status HWND only; actual-font text-fit measurement remains Rust in-process, not performed here'; TailIDs=@($tailIds); FullTail=$tailFull; TailProof=$tailProof; RightMarginIDs=@($rightMarginIds); RightMargins=$rightMargins.ToArray(); SegmentWidths=$segmentWidths.ToArray(); FieldWidths=$fieldWidths.ToArray(); Actions=$actionGeometry.ToArray(); Network=$networkGeometry.ToArray(); Children=$rects.ToArray() }
     for ($i=$startFailures;$i -lt $uiFailures.Count;$i++) { Write-Warning $uiFailures[$i] }
 }
 function Assert-HistoryLayout([string]$Label) { Assert-PageLayout $Label }
@@ -1963,7 +2011,7 @@ try {
     $stage='clean owned-child exit'
     Assert-Child
     [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002)
-    if (-not $child.WaitForExit(38000)) { throw 'Owned child clean exit exceeded 38 seconds' }
+    if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Child })) { throw 'Owned child clean exit exceeded 38 seconds' }
     if ($child.ExitCode -ne 0) { throw "Owned child exit code $($child.ExitCode)" }
     Assert-ConfigUnchanged
     Record 'clean exact-child exit, unsaved config bytes unchanged' $ownedPid
@@ -1980,7 +2028,7 @@ try {
                 Assert-Identity
                 if ($window -eq [IntPtr]::Zero) { $window=[ProxyUiSmoke]::Find([uint32]$ownedPid) }
                 if ($window -ne [IntPtr]::Zero) { [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002) }
-                if (-not $child.WaitForExit(38000)) {
+                if (-not [SmokeExit]::WaitForCleanup($child,$window,38000,{ Assert-Identity })) {
                     Assert-Identity
                     $child.Kill() # Process object retains the original OS handle.
                     if (-not $child.WaitForExit(5000)) { throw 'Pinned child termination exceeded five seconds' }

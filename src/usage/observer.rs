@@ -186,12 +186,33 @@ impl UsageObserver {
             self.report.parse_error = true;
             return;
         }
-        let kind = root.get("type").and_then(Value::as_str).unwrap_or(event);
-        let responses_terminal = matches!(
-            kind,
-            "response.completed" | "response.failed" | "response.incomplete"
-        );
-        let responses_error = matches!(kind, "response.failed" | "response.incomplete");
+        // SSE 的默认事件名 message 不等同于 Anthropic JSON 的 type: message。
+        let payload_type = root.get("type").and_then(Value::as_str);
+        let kind = payload_type.unwrap_or(event);
+        let object = root
+            .get("object")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let is_terminal = |s| matches!(s, Some("completed" | "failed" | "incomplete"));
+        let event_status = kind.strip_prefix("response.");
+        // Some SSE envelopes also carry object: response on the outer object.
+        let envelope = self.report.format == ObservationFormat::Sse
+            && is_terminal(event_status)
+            && root.get("response").is_some_and(Value::is_object);
+        let direct_response = object == "response" && !envelope;
+        let response_status = if direct_response {
+            root.get("status").and_then(Value::as_str)
+        } else {
+            event_status
+        };
+        let responses_terminal = is_terminal(response_status);
+        if self.final_seen
+            && self.report.provider == Provider::OpenAiResponses
+            && responses_terminal
+        {
+            return;
+        }
+        let responses_error = matches!(response_status, Some("failed" | "incomplete"));
         if root.get("error").is_some_and(|v| !v.is_null())
             || kind == "error"
             || event == "error"
@@ -206,24 +227,20 @@ impl UsageObserver {
             self.final_seen = true;
             return;
         }
-        let object = root
-            .get("object")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
         let (provider, payload) = if kind == "message_start" {
             (
                 Provider::Anthropic,
                 root.get("message").unwrap_or(&Value::Null),
             )
-        } else if kind == "message_delta" || kind == "message" {
+        } else if kind == "message_delta" || payload_type == Some("message") {
             (Provider::Anthropic, &root)
+        } else if direct_response {
+            (Provider::OpenAiResponses, &root)
         } else if responses_terminal {
             (
                 Provider::OpenAiResponses,
                 root.get("response").unwrap_or(&Value::Null),
             )
-        } else if object == "response" {
-            (Provider::OpenAiResponses, &root)
         } else if object.starts_with("chat.completion") {
             (Provider::OpenAiChat, &root)
         } else if let Some(usage) = root.get("usage").filter(|v| v.is_object()) {

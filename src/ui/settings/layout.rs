@@ -1,12 +1,90 @@
 //! 字段宽度与网络页响应式排布；只移动 HWND，不重建或提交草稿。
 use super::*;
+use windows_sys::Win32::Graphics::Gdi::{
+    DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX, DT_WORDBREAK, DrawTextW, GetDC, HFONT, ReleaseDC,
+    SelectObject,
+};
+
+pub(super) const FORM_WIDTH_DIP: i32 = 688;
+pub(super) const FIELD_X: i32 = 136;
+pub(super) const FIRST_ROW: i32 = 100;
+pub(super) const ROW_STEP: i32 = 38;
+pub(super) const ACTION_GAP: i32 = 16;
+pub(super) const ACTION_HEIGHT: i32 = 32;
+pub(super) const WRAPPED_ACTION_STEP: i32 = 44;
+pub(super) const BUTTON_COLUMNS: [(i32, i32); 4] = [(24, 148), (188, 196), (400, 148), (564, 148)];
+pub(super) const PORT_WIDTH: i32 = 64;
+const PORT_HINT_WIDTH: i32 = 204;
+const INLINE_HINT_MIN_DIP: i32 = 528;
+const HINT_ROW_DIP: i32 = 28;
 
 pub(super) const NETWORK_TWO_COLUMNS_DIP: i32 = 680;
-const NETWORK_ROW_DIP: i32 = 88;
+pub(super) const NETWORK_ROW_DIP: i32 = 84;
+pub(super) const NETWORK_HINT_Y: i32 = 56;
+pub(super) const NETWORK_HINT_HEIGHT: i32 = 22;
 const NETWORK_COLUMN_MAX_DIP: i32 = 400;
 
-pub(super) fn logical_width(width: i32, dpi: u32) -> i32 {
-    ((i64::from(width) * 96 + i64::from(dpi.max(1)) / 2) / i64::from(dpi.max(1))) as i32
+pub(super) fn form_width(width: i32, dpi: u32) -> (i32, i32) {
+    let width = width.min(scale(FORM_WIDTH_DIP, dpi)).max(1);
+    // Largest d such that floor((d * dpi + 48) / 96) <= width. Rounding
+    // 1375 px to the nearest DIP at 200% would clip the last button.
+    let dip = (i64::from(width) * 96 + 47) / i64::from(dpi.max(1));
+    (width, dip as i32)
+}
+
+// winuser.h SS_NOPREFIX | SS_EDITCONTROL: keep literal '&' and wrap long path
+// components with the same edit-style line breaking used for measurement.
+pub(super) const NOTE_STYLE: u32 = 0x0080 | 0x2000;
+
+pub(super) fn note_height(control: HWND, width: i32) -> i32 {
+    // SAFETY: Only owner-thread STATICs. Finish all window messages before
+    // selecting the borrowed font; restore it and release the DC on every path.
+    unsafe {
+        // Include room for an extended-length Windows path plus the explanatory text.
+        let len = GetWindowTextLengthW(control).clamp(0, 32_768 + 256);
+        let mut caption = vec![0; len as usize + 1];
+        let count = GetWindowTextW(control, caption.as_mut_ptr(), len + 1);
+        let font = SendMessageW(control, WM_GETFONT, 0, 0) as HFONT;
+        if count == 0 || font.is_null() {
+            return 0;
+        }
+        let dc = GetDC(control);
+        if dc.is_null() {
+            return 0;
+        }
+        let previous = SelectObject(dc, font);
+        let mut bounds = RECT {
+            right: width,
+            ..Default::default()
+        };
+        if !previous.is_null() && previous as isize != -1 {
+            DrawTextW(
+                dc,
+                caption.as_ptr(),
+                count,
+                &mut bounds,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL,
+            );
+            SelectObject(dc, previous);
+        }
+        ReleaseDC(control, dc);
+        bounds.bottom
+    }
+}
+
+fn wrapped_column(index: usize, width_dip: i32) -> (i32, i32) {
+    // Below 408 DIP, share the remaining space instead of clipping only column two.
+    let width = ((width_dip - 16) / 2).clamp(1, 196);
+    (24 + (index % 2) as i32 * (width + 16), width)
+}
+
+fn column_width(x: i32, w: i32, available: i32, dpi: u32) -> i32 {
+    // Rounding the last column's X and width independently can leave a pixel gap.
+    if (x, w) == BUTTON_COLUMNS[3] {
+        available
+    } else {
+        scale(w, dpi).min(available)
+    }
 }
 
 pub(super) fn network_columns(width_dip: i32) -> usize {
@@ -18,76 +96,110 @@ pub(super) fn network_columns(width_dip: i32) -> usize {
 }
 pub(super) fn network_actions_y(width_dip: i32) -> i32 {
     let rows = numeric::NETWORK.len().div_ceil(network_columns(width_dip));
-    160 + rows as i32 * NETWORK_ROW_DIP - 4 + 24
+    FIRST_ROW
+        + (rows as i32 - 1) * NETWORK_ROW_DIP
+        + NETWORK_HINT_Y
+        + NETWORK_HINT_HEIGHT
+        + ACTION_GAP
 }
 
 impl Settings {
+    // Use the same wrapped rows to measure the document and to move its HWNDs.
+    pub(super) fn form_row(
+        &self,
+        width_dip: i32,
+        (control, x, y, w, h): (HWND, i32, i32, i32, i32),
+    ) -> (i32, i32, i32, i32) {
+        if width_dip >= FORM_WIDTH_DIP {
+            return (x, y, w, h);
+        }
+        if width_dip < INLINE_HINT_MIN_DIP
+            && [
+                self.key,
+                self.key_visibility,
+                self.injection,
+                self.base_labels[2],
+                self.base_labels[3],
+            ]
+            .contains(&control)
+        {
+            return (x, y + HINT_ROW_DIP, w, h);
+        }
+        if control == self.login {
+            return (24, y, FORM_WIDTH_DIP, h);
+        }
+        if control == self.login_status {
+            return (24, y + ROW_STEP, w, h);
+        }
+        // SAFETY: Same-thread live child ID query only.
+        let id = unsafe { GetDlgCtrlID(control) as u32 };
+        if id == LOGIN_QUERY {
+            return (24, y + ROW_STEP, w, h);
+        }
+        if let Some(index) = [ROLLBACK, EXPORT, IMPORT, RESTORE, DISCARD, 2038]
+            .iter()
+            .position(|candidate| *candidate == id)
+        {
+            // The query occupies one extra row, then the four file actions split in two.
+            let extra = if index < 2 { 1 } else { 2 };
+            let (x, w) = wrapped_column(index, width_dip);
+            return (x, y + extra * ROW_STEP, w, h);
+        }
+        (x, y, w, h)
+    }
+
     pub(super) fn row_geometry(
         &self,
         dpi: u32,
         width: i32,
         row: (HWND, i32, i32, i32, i32),
     ) -> (i32, i32, i32, i32) {
-        let (control, x, y, w, h) = row;
+        let control = row.0;
+        let (x, y, w, h) = self.form_row(self.layout_width.get(), row);
         let px = |dip| scale(dip, dpi);
-        let available = |left: i32| (width - (left - px(24))).max(1);
-        let fixed = |left: i32, top: i32, cap: i32, height: i32| {
-            (left, top, px(cap).min(available(left)), px(height))
+        let available = |left: i32| (px(24) + width - left).max(1);
+        let fixed = |left: i32| (left, px(y), column_width(x, w, available(left), dpi), px(h));
+        let left = px(FIELD_X);
+        // Budget for the longest rejection/clipboard message, not just “1–65535”.
+        // The IP Edit gets 96..256 DIP over the supported 528..688 DIP range.
+        let before_port = px(8) + px(32) + px(4);
+        let inline_hint = self.layout_width.get() >= INLINE_HINT_MIN_DIP;
+        let after_port = if inline_hint {
+            px(8) + px(PORT_HINT_WIDTH)
+        } else {
+            0
         };
-        let left = px(180);
-        let ip_width = px(256).min((available(left) - px(172)).max(1));
+        let ip_width =
+            px(256).min((available(left) - before_port - px(PORT_WIDTH) - after_port).max(1));
         if control == self.ip {
-            return (left, px(y - 48), ip_width, px(h));
+            return (left, px(y), ip_width, px(h));
         }
         if let Some(number) = self
             .numbers
             .iter()
             .find(|number| number.control == self.port)
         {
-            let port_label_x = left + ip_width + px(16);
+            let port_x = left + ip_width + before_port;
             if control == number.label {
-                return fixed(port_label_x, px(y - 48), 40, h);
+                return fixed(left + ip_width + px(8));
             }
             if control == number.control {
-                return fixed(port_label_x + px(48), px(y - 48), 108, h);
+                return fixed(port_x);
             }
-            if control == number.hint
-                && let Some(&(_, _, input_y, _, input_height)) =
-                    self.controls.iter().find(|row| row.0 == self.port)
-            {
-                // Scale the actual Edit top and height separately, just as the
-                // HWND is arranged. Scaling their DIP sum rounds one pixel up
-                // into the Edit at 125%/175%; keep a real four-DIP gap instead.
-                let hint_top = px(input_y - 48) + px(input_height) + px(4);
-                return fixed(left, hint_top, 550, 20);
+            if control == number.hint {
+                if !inline_hint {
+                    return (left, px(y + 30), available(left), px(h));
+                }
+                return fixed(port_x + px(PORT_WIDTH) + px(8));
             }
         }
         let key_button_width = px(148).min(available(left) / 2);
         let key_button_x = left + available(left) - key_button_width;
         if control == self.key {
-            return (
-                left,
-                px(y - 48),
-                (key_button_x - left - px(8)).max(1),
-                px(h),
-            );
+            return (left, px(y), (key_button_x - left - px(8)).max(1), px(h));
         }
         if control == self.key_visibility {
-            return (key_button_x, px(y - 48), key_button_width.max(1), px(h));
-        }
-        let cap = if control == self.injection || control == self.storage {
-            Some(320)
-        } else if control == self.secrets {
-            Some(440)
-        } else if control == self.theme {
-            Some(456)
-        } else if control == self.category {
-            Some(864)
-        } else {
-            None
-        };
-        if let Some(cap) = cap {
-            return fixed(px(x), px(y - 48), cap, h);
+            return (key_button_x, px(y), key_button_width.max(1), px(h));
         }
         for (index, number) in self
             .numbers
@@ -102,73 +214,23 @@ impl Settings {
             let column = index % columns;
             let row = index / columns;
             let left = px(24) + column as i32 * (column_width + px(24));
-            let top = px(160 - 48 + row as i32 * NETWORK_ROW_DIP);
+            let top = px(FIRST_ROW + row as i32 * NETWORK_ROW_DIP);
             if control == number.label {
-                return (left, top, column_width, px(24));
+                return (left, top, column_width, px(22));
             }
             if control == number.control {
-                return (left, top + px(28), px(148).min(column_width), px(30));
+                return (left, top + px(24), px(148).min(column_width), px(30));
             }
             if control == number.hint {
-                return (left, top + px(62), column_width, px(22));
+                return (
+                    left,
+                    top + px(NETWORK_HINT_Y),
+                    column_width,
+                    px(NETWORK_HINT_HEIGHT),
+                );
             }
         }
-        // Compact CONNECT's short port array; URL/Origin/CIDR lists remain elastic.
-        if self
-            .fields
-            .iter()
-            .any(|(handle, _, field)| *handle == control && *field == "connect_allowed_ports")
-        {
-            return fixed(px(280), px(y - 48), 220, h);
-        }
-        // Text lists and credentials use the space the user actually has. Native
-        // checkbox captions carry their own accessible name instead of an empty
-        // checkbox paired with a separate static label.
-        if let Some(&(label, edit)) = self
-            .field_rows
-            .iter()
-            .find(|(label, edit)| *label == control || *edit == control)
-        {
-            // SAFETY: Same-thread live child style query; no native dispatch.
-            let checkbox = unsafe {
-                GetWindowLongPtrW(edit, GWL_STYLE) as u32 & BS_TYPEMASK as u32
-                    == BS_AUTOCHECKBOX as u32
-            };
-            let left = if checkbox { px(24) } else { px(280) };
-            if control == edit {
-                return (left, px(y - 48), available(left), px(h));
-            }
-            if control == label {
-                return fixed(px(24), px(y - 48), 244, h);
-            }
-        }
-        // File actions retain their original IDs but wrap on narrow work areas.
-        // SAFETY: Same-thread live child ID query; no native dispatch.
-        let id = unsafe { GetDlgCtrlID(control) as u32 };
-        if self.layout_width.get() < 688 {
-            if let Some(index) = [ROLLBACK, EXPORT, IMPORT, RESTORE]
-                .iter()
-                .position(|candidate| *candidate == id)
-            {
-                let left = px(24 + (index % 2) as i32 * 176);
-                return fixed(left, px(474 - 48 + (index / 2) as i32 * 42), 164, h);
-            }
-            if id == LOGIN_QUERY {
-                return fixed(px(24), px(398 - 48), 144, h);
-            }
-            if control == self.login {
-                return (px(24), px(y - 48), width.max(1), px(h));
-            }
-            if control == self.login_status {
-                return (px(24), px(436 - 48), width.max(1), px(h));
-            }
-        }
-        let width = if w == 550 || w == 706 {
-            available(px(x))
-        } else {
-            px(w).min(available(px(x)))
-        };
-        (px(x), px(y - 48), width, px(h))
+        fixed(px(x))
     }
 
     pub(super) fn action_geometry(
@@ -181,22 +243,20 @@ impl Settings {
         let index = [SAVE, START, STOP, LOAD]
             .iter()
             .position(|candidate| *candidate == id)?;
-        let narrow = self.layout_width.get() < 688;
-        let (x, y, w) = if narrow {
-            (
-                24 + (index % 2) as i32 * 212,
-                y + (index / 2) as i32 * 44,
-                196,
-            )
+        let (x, y, w) = if self.layout_width.get() < FORM_WIDTH_DIP {
+            let (x, w) = wrapped_column(index, self.layout_width.get());
+            (x, y + (index / 2) as i32 * WRAPPED_ACTION_STEP, w)
         } else {
-            let x = [24, 188, 400, 564][index];
-            (x, y, if id == START { 196 } else { 148 })
+            let (x, w) = BUTTON_COLUMNS[index];
+            (x, y, w)
         };
+        let left = scale(x, dpi);
+        let available = (scale(24, dpi) + width - left).max(1);
         Some((
-            scale(x, dpi),
-            scale(y - 48, dpi),
-            scale(w, dpi).min((width - scale(x - 24, dpi)).max(1)),
-            scale(32, dpi),
+            left,
+            scale(y, dpi),
+            column_width(x, w, available, dpi),
+            scale(ACTION_HEIGHT, dpi),
         ))
     }
 
@@ -261,7 +321,7 @@ impl Settings {
                 1,
                 y,
                 if *handle == self.key_visibility {
-                    x + 551
+                    x + 1
                 } else {
                     x - i32::from(labelled.is_some())
                 },

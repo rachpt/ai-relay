@@ -44,6 +44,10 @@
 
 - [0021：浅深滚动条、小图形抗锯齿与类型化设置输入](0021-light-scrollbars-small-shapes-settings.md)
 
+- [0022：手动非回环监听的可撤销确认](0022-manual-lan-consent.md)
+
+- [0023：固定导航与紧凑设置布局](0023-stable-navigation-compact-settings.md)
+
 ## 使用规则
 
 - 文件名使用递增四位编号，例如 `0002-config-discovery.md`。

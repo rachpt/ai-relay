@@ -8,6 +8,7 @@
 /secrets.dat.*
 /portable.flag
 /window.json
+/lan-consent.dat
 /.window-*.tmp
 /logs/
 /history.sqlite3*

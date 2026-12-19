@@ -56,6 +56,55 @@ fn sse_every_split_utf8_crlf_multidata_and_duplicate_final() {
 }
 
 #[test]
+fn explicit_default_sse_event_does_not_override_chat_usage() {
+    let data = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"model\":\"test-model\",",
+        "\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let expected = observe(data.as_bytes(), true, 1, true);
+    assert_eq!(expected.provider, Provider::OpenAiChat);
+    assert_eq!(expected.usage.total_tokens, Some(5));
+    let stream = format!("event: message\n{data}");
+    assert_eq!(observe(stream.as_bytes(), true, 1, true), expected);
+}
+
+#[test]
+fn responses_json_terminal_status_matches_streamed_usage_and_error() {
+    for status in ["completed", "incomplete", "failed"] {
+        for usage in [
+            serde_json::json!({"input_tokens":10, "output_tokens":5, "total_tokens":15}),
+            serde_json::Value::Null,
+        ] {
+            let response = serde_json::json!({
+                "object": "response", "model": "test/response", "status": status,
+                "error": (status == "failed").then(|| serde_json::json!({"message":"private-error"})),
+                "usage": usage,
+            });
+            let stream = format!("event: response.{status}\ndata: {{\"response\":{response}}}\n\n");
+            let mut expected = observe(stream.as_bytes(), true, 1, true);
+            assert_eq!(expected.provider, Provider::OpenAiResponses);
+            assert_eq!(expected.model.as_deref(), Some("test/response"));
+            assert_eq!(expected.provider_error, status != "completed");
+            assert_eq!(expected.usage.total_tokens, usage["total_tokens"].as_u64());
+            assert!(!expected.truncated && !expected.parse_error);
+            let direct = format!("data: {response}\n\n");
+            assert_eq!(observe(direct.as_bytes(), true, 1, true), expected);
+            let mut envelope = serde_json::json!({"object": "response", "response": response});
+            let named = format!("event: response.{status}\ndata: {envelope}\n\n");
+            assert_eq!(observe(named.as_bytes(), true, 1, true), expected);
+            envelope["type"] = format!("response.{status}").into();
+            let typed = format!("data: {envelope}\n\n");
+            assert_eq!(observe(typed.as_bytes(), true, 1, true), expected);
+            expected.format = ObservationFormat::Json;
+            let json = observe(response.to_string().as_bytes(), false, 1, true);
+            assert_eq!(json, expected, "status={status}");
+            assert!(!format!("{json:?}").contains("private-error"));
+        }
+    }
+}
+
+#[test]
 fn responses_json_and_completed_event() {
     let response = r#"{"object":"response","model":"test/response","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":2}}}"#;
     let json = observe(response.as_bytes(), false, 3, true);
@@ -98,6 +147,46 @@ fn responses_failed_and_incomplete_preserve_usage_and_freeze_terminal_snapshot()
                 assert!(!format!("{r:?}").contains("private-error-payload"));
             }
         }
+    }
+}
+
+#[test]
+fn responses_completed_ignores_late_failed_and_incomplete_snapshots() {
+    let first = concat!(
+        "event: response.completed\n",
+        "data: {\"response\":{\"model\":\"first\",\"usage\":{\"total_tokens\":5}}}\n\n"
+    );
+    for status in ["failed", "incomplete"] {
+        let late = serde_json::json!({
+            "object": "response", "status": status, "model": "late", "usage": {"total_tokens": 999},
+            "error": (status == "failed").then(|| serde_json::json!({"message":"late"})),
+        });
+        for stream in [
+            format!("{first}data: {late}\n\n"),
+            format!("{first}event: response.{status}\ndata: {{\"response\":{late}}}\n\n"),
+        ] {
+            for complete in [true, false] {
+                let r = observe(stream.as_bytes(), true, 1, complete);
+                assert_eq!(r.model.as_deref(), Some("first"));
+                assert_eq!(r.usage.total_tokens, Some(5));
+                assert!(!r.provider_error && !r.parse_error);
+                assert_eq!(r.truncated, !complete);
+            }
+        }
+    }
+}
+
+#[test]
+fn independent_sse_error_after_responses_or_chat_usage_is_still_reported() {
+    for first in [
+        r#"{"type":"response.completed","response":{"usage":{"total_tokens":5}}}"#,
+        r#"{"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+    ] {
+        let stream = format!("data: {first}\n\nevent: error\ndata: {{}}\n\n");
+        let r = observe(stream.as_bytes(), true, 1, true);
+        assert!(r.provider_error);
+        assert_eq!(r.usage.total_tokens, Some(5));
+        assert!(!r.truncated);
     }
 }
 

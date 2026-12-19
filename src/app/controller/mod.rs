@@ -27,8 +27,8 @@ mod worker;
 
 pub(crate) use results::ResultQueue;
 pub(crate) use types::{
-    AutostartResponse, Command, ConfigResponse, Event, HistoryResponse, LogResponse,
-    LogViewSnapshot, OverviewSnapshot, WindowResponse,
+    AutostartResponse, Command, ConfigResponse, Event, EventKind, HistoryResponse, LanAction,
+    LanConsent, LogResponse, LogViewSnapshot, OverviewSnapshot, WindowResponse,
 };
 
 use results::{event_overflow, overflow_message};

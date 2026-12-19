@@ -300,15 +300,24 @@ impl History {
                         self.set_status("别名已更新，请重新查询。");
                     }
                 }
-                HistoryResponse::PolicyChanged { report, .. } if key == "policy" => {
+                HistoryResponse::PolicyChanged {
+                    report,
+                    backup_warning,
+                    ..
+                } if key == "policy" => {
                     self.applied_policy = Some(report.options);
                     self.preview = None;
                     self.storage(&report.storage);
                     self.clear_report("策略已更新；旧报表已失效，请重新查询。");
-                    self.set_status(&format!(
+                    let mut status = format!(
                         "历史策略已保存并应用；删除 {} 条记录；checkpoint {:?}。",
                         report.removed_records, report.checkpoint
-                    ));
+                    );
+                    if let Some(warning) = backup_warning {
+                        status.push_str("\r\n");
+                        status.push_str(&warning);
+                    }
+                    self.set_status(&status);
                 }
                 HistoryResponse::ClearPreview {
                     directory,

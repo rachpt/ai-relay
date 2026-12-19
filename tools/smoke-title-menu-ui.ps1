@@ -791,6 +791,10 @@ try {
     Record '30 alternating theme+WM_THEMECHANGED refreshes; native menus may keep system palette' $resources.ToArray()
 
     $stage='actual File Exit menu selection and normal asynchronous flush/exit'
+    # Restore only the fixture URL after the last draft check; theme is already back to light.
+    Guard
+    [TitleMenuSmoke.Native]::SetText($draftEdit,[uint32]$ownedPid,'http://127.0.0.1:1/v1')
+    if ((Text $draftEdit) -cne 'http://127.0.0.1:1/v1') { throw 'Fixture URL not restored before File Exit' }
     # No Save/Reload/import/export, clipboard, startup, proxy start, or file dialog.
     Open-Menu | Out-Null
     $file=Select-Submenu 0

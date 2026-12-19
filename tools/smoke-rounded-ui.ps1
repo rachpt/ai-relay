@@ -265,6 +265,7 @@ $usingPattern = '(?m)^using [^;\r\n]+;\r?$'
 $usings = @([regex]::Matches($joined,$usingPattern) | ForEach-Object { $_.Value.Trim() } | Select-Object -Unique)
 $combined = ($usings -join "`n") + "`n" + [regex]::Replace($joined,$usingPattern,'')
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition $combined
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 if ($ValidateOnly) {
     Write-Output 'PASS: declaration extraction and combined C# compilation only; no build, EXE lookup/launch, mutex, GUI, network, mock, system setting or acceptance test run'
     return
@@ -703,7 +704,7 @@ try {
     $stage='clean exact-child exit'
     Assert-Child
     [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002)
-    if (-not $child.WaitForExit(38000) -or $child.ExitCode -ne 0) { throw 'Exact child clean exit failed/timed out; never killed' }
+    if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Child }) -or $child.ExitCode -ne 0) { throw 'Exact child clean exit failed/timed out; never killed' }
     if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($config)) -cne $configBytes) { throw 'Clean exit wrote unsaved config' }
     Record 'clean exact-child exit and byte-identical config' $ownedPid
 } catch {
@@ -719,7 +720,7 @@ try {
                 Assert-Identity
                 if ($window -eq [IntPtr]::Zero) { $window=[ProxyUiSmoke]::Find([uint32]$ownedPid) }
                 if ($window -ne [IntPtr]::Zero) { [ProxyUiSmoke]::Post($window,[uint32]$ownedPid,0x111,1002) }
-                if (-not $child.WaitForExit(38000)) { throw 'Own cleanup timed out; child left alive and temp retained; no kill' }
+                if (-not [SmokeExit]::WaitForExit($child,$window,38000,{ Assert-Identity })) { throw 'Own cleanup timed out; child left alive and temp retained; no kill' }
             }
             $exited=$child.HasExited
         } catch { $cleanupErrors.Add($_.Exception.Message) }

@@ -195,6 +195,17 @@ async fn json_and_chunked_sse_preserve_payload_and_record_once() {
 }
 
 #[tokio::test]
+async fn failed_responses_json_keeps_reported_usage_and_passes_through_once() {
+    let body = br#"{"object":"response","status":"failed","model":"test-model","error":{"message":"private-error"},"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}"#;
+    let store = roundtrip("application/json", None, body.to_vec(), false).await;
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.aggregate.counters.provider_errors, 1);
+    assert_eq!(snapshot.aggregate.counters.truncated, 0);
+    assert_eq!(snapshot.aggregate.observed_tokens.total_tokens, Some(5));
+    assert_eq!(snapshot.groups[0].model.as_deref(), Some("test-model"));
+}
+
+#[tokio::test]
 async fn compressed_unsupported_and_oversized_payloads_pass_through() {
     // Valid gzip member containing an empty payload, with binary bytes.
     let gzip = vec![

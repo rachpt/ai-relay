@@ -316,6 +316,7 @@ public static class Native {
 '@
 $declarations.Add($interactionSource)
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition ($declarations -join "`n")
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 $tokens=$null; $parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
 if ($parseErrors.Count) { throw ('PowerShell parser errors: '+($parseErrors.Message -join '; ')) }
@@ -972,7 +973,7 @@ try {
             if ($window -ne [IntPtr]::Zero) {
                 [TitleMenuSmoke.Native]::Post($window,[uint32]$ownedPid,0x111,1002,0)
                 $remaining=[Math]::Max(0,[Math]::Min(7000,[int](($BudgetSeconds-$clock.Elapsed.TotalSeconds)*1000)))
-                $normalExit=$child.WaitForExit($remaining)
+                $normalExit=if ($matrixFinished) { $child.WaitForExit($remaining) } else { [SmokeExit]::WaitForExit($child,$window,$remaining,{ Identity }) }
                 if ($normalExit) { Assert-True ($child.ExitCode -eq 0) 'Owned exit command returned nonzero exit code' }
             }
             Record 'owned command 1002 exit; no kill fallback' $normalExit

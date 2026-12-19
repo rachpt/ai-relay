@@ -8,6 +8,21 @@ use crate::{
     windows::{autostart, preferences},
 };
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LanAction {
+    Start,
+    Restart,
+    SaveAndApply,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LanConsent {
+    Once,
+    Remember,
+    /// GUI 只请求复用；控制线程必须再次验证当前目录中的记录。
+    Reuse,
+}
+
 pub(crate) enum Command {
     Load,
     #[allow(dead_code)] // 保留不启动代理的独立保存契约。
@@ -18,12 +33,16 @@ pub(crate) enum Command {
     /// 兼容旧 UI；参数不参与启动，始终使用已保存会话。
     Start(Box<Config>),
     Restart,
-    /// 仅由 GUI 风险确认产生，绑定当前目录和配置；授权只用于本次操作。
+    /// 仅用于 GUI 手动操作，IPC、自动启动和回滚不能进入该路径。
     ConfirmLanStart {
         directory: PathBuf,
         config: Box<Config>,
         plaintext_confirmed: bool,
-        apply: bool,
+        action: LanAction,
+        consent: LanConsent,
+    },
+    ForgetLanConsent {
+        directory: PathBuf,
     },
     SaveAndApply {
         config: Box<Config>,
@@ -50,6 +69,7 @@ pub(crate) enum Command {
     },
     ConfigRestoreConfirm {
         confirmed: bool,
+        confirmed_history: Option<config::HistoryConfig>,
     },
     ConfigMigrationPreview {
         mode: config::StorageMode,
@@ -76,6 +96,7 @@ pub(crate) enum Command {
     },
     HistoryStorage,
     HistoryConfigure {
+        directory: PathBuf,
         retention_days: u32,
         max_records: u32,
         confirmed: bool,
@@ -121,6 +142,20 @@ pub(crate) enum Command {
     LogApplyOptions {
         logging: config::LoggingConfig,
     },
+}
+
+impl Command {
+    /// 独立 IPC、打开目录和停止进度的普通回执不能提前解锁这些 GUI 操作。
+    pub(crate) fn locks_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::Load
+                | Self::SaveAndApply { .. }
+                | Self::Rollback { .. }
+                | Self::ConfirmLanStart { .. }
+                | Self::ForgetLanConsent { .. }
+        )
+    }
 }
 
 pub(crate) struct LogViewSnapshot {
@@ -182,9 +217,12 @@ pub(crate) enum ConfigResponse {
         config: Box<Config>,
     },
     Imported,
+    /// 主配置已经提交。另发实际快照，不按导入／恢复成功路径自动启动。
+    CommittedWarning(String),
     RestorePreview {
         backup: PathBuf,
         target: PathBuf,
+        history_change: Option<config::HistoryConfig>,
     },
     Restored {
         retained: Option<PathBuf>,
@@ -229,6 +267,7 @@ pub(crate) enum HistoryResponse {
     PolicyChanged {
         directory: PathBuf,
         report: history::PolicyReport,
+        backup_warning: Option<String>,
     },
     ClearPreview {
         directory: PathBuf,
@@ -278,10 +317,24 @@ pub(crate) enum WindowResponse {
     Error(String),
 }
 
+/// 独立设置任务有自己的响应通道，不应清除代理命令的忙碌状态或结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EventKind {
+    Operation,
+    Settings,
+    Overflow,
+    Autostart,
+    ConfigFile,
+    HistoryPolicy,
+}
+
 pub(crate) struct Event {
+    pub kind: EventKind,
     pub config: Option<Config>,
     pub directory: Option<PathBuf>,
     pub directory_locked: bool,
+    pub config_valid: bool,
+    pub lan_remembered: bool,
     pub running: bool,
     pub message: String,
 }

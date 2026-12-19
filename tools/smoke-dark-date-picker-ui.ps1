@@ -309,6 +309,7 @@ $joined=$menuSource+"`n"+$source
 $pattern='(?m)^using [^;\r\n]+;\r?$'
 $usings=@([regex]::Matches($joined,$pattern) | ForEach-Object {$_.Value.Trim()} | Select-Object -Unique)
 Add-Type -TypeDefinition (($usings -join "`n")+"`n"+[regex]::Replace($joined,$pattern,'')) -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 [DarkMenuSmoke]::Validate(); [DateTintNative]::Validate(); [DateTintNative]::ContentSelfTest(); [DateTintNative]::CornerSelfTest(); [DateTintNative]::NavigationRasterSelfTest()
 $tokens=$null;$parseErrors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$parseErrors)
@@ -446,7 +447,14 @@ try{
     if(-not $child.WaitForExit(15000) -or $child.ExitCode -ne 0){throw 'Normal exit failed'};$normalExit=$true;if((Get-FileHash $config).Hash -ne $hash){throw 'Exit changed config'}
 }catch{$failure=$_.Exception.GetBaseException().Message;Write-Warning ($stage+': '+$failure);Write-Host $_.ScriptStackTrace}
 finally{
-    if($null -ne $child -and -not $child.HasExited){try{Guard -Cleanup;[DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x1F,0,0);[DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x111,1002,0);[void]$child.WaitForExit(15000)}catch{Write-Warning 'Fixture retained, not killed'}}
+    if($null -ne $child -and -not $child.HasExited){
+        try{
+            Guard -Cleanup
+            [DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x1F,0,0)
+            [DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x111,1002,0)
+            if(-not [SmokeExit]::WaitForExit($child,$window,15000,{ Guard -Cleanup })){throw 'Exit deadline'}
+        }catch{Write-Warning 'Fixture retained, not killed'}
+    }
     if($oldDpi -ne [IntPtr]::Zero){[DarkMenuSmoke]::Dpi($oldDpi)|Out-Null}
     $calendarScreenOnlyPassed=$calendarScreenOnly.Count -eq 4 -and @($calendarScreenOnly.ToArray() | Where-Object {-not $_.Passed}).Count -eq 0
     $limits=if($NavigationOnly){'NavigationOnly: private dark fixture; owned main window and visible target dates after posted logs/history page changes, without reading hidden status 2354. All four independent popups require PageDown screen-only copies at scheduled 0/50/350/1000ms with actual copy times, strict owner/visibility/occlusion checks and no skip accepted. Each popup is checked for native minimum, ISO/native dates, stable calendar print/content only after its screen-only run, and Right/Enter selection. Config hash and normal exit guards retained. Full-mode startup, light/theme/closed/empty states and GDI-cycle matrix were NOT executed; this scope does not supersede any previous full-mode failure. No native next-button mouse, real high contrast/multi-monitor/hardware-input/reader acceptance'}else{'OFFSCREEN native raster/content checks retained, including calendar today footer; all four date HWNDs checked for no window region even when hidden. Optional light-date physical outer/corner evidence explicitly skips occlusion/clipping/movement or a 500ms visibility-check limit and does not assert pixel-perfect borders. All four dark calendars require fresh-popup PageDown screen-only copies scheduled at 0/50/350/1000ms before dark PrintWindow tests; actual monotonic copy times are recorded, analysis/PNG saving is deferred until after sampling, and any required skip fails the run. Existing date semantics, light/closed states and print/content checks remain. PageDown HWND input only, not native next-button mouse coverage. No real high contrast/multi-monitor/hardware-input/reader acceptance'}

@@ -105,7 +105,7 @@ pub(super) async fn prepare(
         _permit: permit,
         access,
         metrics: state.metrics.clone(),
-        idle_secs: state.config.network.response_body_idle_timeout_secs,
+        idle_secs: state.config.network.tunnel_idle_timeout_secs,
     })
 }
 

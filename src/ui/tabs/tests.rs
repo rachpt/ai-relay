@@ -448,7 +448,35 @@ impl Drop for FailSave {
 }
 
 #[test]
-fn print_and_erase_restore_caller_dc_and_skip_drawing_if_save_fails() {
+fn themed_erase_does_not_blank_the_last_navigation_frame() {
+    let host = Host::new();
+    let canvas = Canvas::new();
+    host.layout(96);
+    let hwnd = host.tabs.handle;
+    // SAFETY: The test owns this hidden tab and its private memory DC. Probe
+    // the intermediate erase pass, not just pixels after the next WM_PAINT.
+    unsafe {
+        for kind in [Resolved::Light, Resolved::Dark] {
+            apply(hwnd, kind, palette(kind), 96);
+            SendMessageW(hwnd, TCM_SETCURSEL, 2, 0);
+            canvas.print(hwnd);
+            let surface = inset(item_rect(hwnd, 2), 3).unwrap();
+            let mark = indicator_rect(surface, 96).unwrap();
+            let x = (mark.left + mark.right) / 2;
+            let y = (mark.top + mark.bottom) / 2;
+            assert_eq!(GetPixel(canvas.dc, x, y), palette(kind).accent);
+            assert_eq!(SendMessageW(hwnd, WM_ERASEBKGND, canvas.dc as WPARAM, 0), 1);
+            assert_eq!(
+                GetPixel(canvas.dc, x, y),
+                palette(kind).accent,
+                "erase exposed an empty navigation bar"
+            );
+        }
+    }
+}
+
+#[test]
+fn print_preserves_caller_dc_and_erase_never_draws_even_if_save_fails() {
     let host = Host::new();
     let canvas = Canvas::new();
     let hwnd = host.tabs.handle;
@@ -501,7 +529,8 @@ fn print_and_erase_restore_caller_dc_and_skip_drawing_if_save_fails() {
         canvas.print(hwnd);
         assert_eq!(GetPixel(canvas.dc, 1, 1), sentinel);
         assert_eq!(dc_state(canvas.dc), before);
-        assert_eq!(SendMessageW(hwnd, WM_ERASEBKGND, canvas.dc as WPARAM, 0), 0);
+        // Opaque screen painting handles erase without needing a saved DC.
+        assert_eq!(SendMessageW(hwnd, WM_ERASEBKGND, canvas.dc as WPARAM, 0), 1);
         assert_eq!(GetPixel(canvas.dc, 1, 1), sentinel);
         assert_eq!(dc_state(canvas.dc), before);
     }
@@ -739,6 +768,9 @@ fn repeated_theme_hover_print_and_destroy_do_not_leak_gdi_objects() {
                 host.tabs.set_font(font.0);
                 for kind in [Resolved::Light, Resolved::Dark] {
                     apply(host.tabs.handle, kind, palette(kind), dpi);
+                    let data = presentation(host.tabs.handle).unwrap();
+                    let state = snapshot(host.tabs.handle, &data).unwrap();
+                    present(canvas.dc, &data, &state);
                     canvas.print(host.tabs.handle);
                     SendMessageW(
                         host.tabs.handle,

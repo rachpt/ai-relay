@@ -238,6 +238,60 @@ fn disk_failure_is_visible_but_memory_continues_and_clear_reports_errors() {
     stop(&mut service);
 }
 #[test]
+fn failed_reconfiguration_preserves_filters_file_output_and_recent_entries() {
+    let temp = Temp::new();
+    let mut service = LogService::start(
+        temp.logs(),
+        LogOptions {
+            access_enabled: false,
+            recent_entries: 3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let handle = service.handle();
+    emit(&service, 3);
+
+    // 轮转文件位置被目录占用，重配清理必定失败，但当前日志仍可写。
+    let blocked = temp.logs().join("ai-relay.1.log");
+    fs::create_dir(&blocked).unwrap();
+    let next = LogOptions {
+        level: LogLevel::Error,
+        file_enabled: false,
+        access_enabled: true,
+        recent_entries: 1,
+        ..Default::default()
+    };
+    assert!(matches!(
+        service.configure(next.clone()),
+        Err(LogError::UnsafePath)
+    ));
+    let failed = handle.snapshot(Some(0));
+    assert_eq!(failed.status.disk_errors, 1);
+    assert!(failed.status.last_disk_error.is_some());
+    assert_eq!(failed.entries.len(), 3);
+    assert!(!failed.gap);
+
+    let access = LogEvent::Access {
+        level: LogLevel::Error,
+        metadata: AccessMetadata::default(),
+    };
+    assert_eq!(handle.try_log(access), TryLogResult::Queued);
+    service.barrier().unwrap();
+    assert_eq!(handle.snapshot(None).cursor, 3);
+    emit(&service, 1);
+    let snapshot = handle.snapshot(None);
+    assert_eq!(snapshot.cursor, 4);
+    assert_eq!(snapshot.entries.len(), 3);
+    assert_eq!(snapshot.entries[0].sequence, 2);
+    assert_eq!(snapshot.status.last_persisted_sequence, Some(4));
+
+    fs::remove_dir(blocked).unwrap();
+    service.configure(next).unwrap();
+    assert_eq!(handle.snapshot(None).entries.len(), 1);
+    stop(&mut service);
+}
+#[test]
 fn retention_and_count_are_applied_on_start_and_configuration() {
     let temp = Temp::new();
     fs::create_dir_all(temp.logs()).unwrap();

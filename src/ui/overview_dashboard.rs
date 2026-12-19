@@ -338,18 +338,17 @@ pub(super) use {painting::draw, surface::attach};
 
 #[cfg(windows)]
 mod painting {
+    use super::super::frame::Frame;
     use super::super::theme::{Palette, Resolved, blend};
     use super::*;
     use crate::windows::scale;
     use windows_sys::Win32::{
         Foundation::{RECT, SIZE},
         Graphics::Gdi::{
-            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DC_BRUSH, DC_PEN, DT_CENTER,
-            DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-            DeleteObject, DrawTextW, Ellipse, FillRect, GetStockObject, GetTextExtentPoint32W,
-            HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, LineTo, MoveToEx, Rectangle,
-            RestoreDC, RoundRect, SRCCOPY, SaveDC, SelectObject, SetBkMode, SetDCBrushColor,
-            SetDCPenColor, SetTextColor, TRANSPARENT,
+            DC_BRUSH, DC_PEN, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+            DT_VCENTER, DrawTextW, Ellipse, FillRect, GetStockObject, GetTextExtentPoint32W, HDC,
+            HFONT, IntersectClipRect, LineTo, MoveToEx, Rectangle, RestoreDC, RoundRect, SaveDC,
+            SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT,
         },
         UI::Controls::DRAWITEMSTRUCT,
     };
@@ -918,56 +917,6 @@ mod painting {
         }
     }
 
-    struct Frame {
-        dc: HDC,
-        bitmap: HBITMAP,
-        previous: HGDIOBJ,
-    }
-    impl Frame {
-        unsafe fn new(target: HDC, width: i32, height: i32) -> Option<Self> {
-            // SAFETY: Private GDI objects; a bitmap is always deselected before
-            // deletion. Bound transient storage to 16M pixels (normally 64 MiB).
-            unsafe {
-                if width <= 0
-                    || height <= 0
-                    || u64::from(width as u32) * u64::from(height as u32) > 16_777_216
-                {
-                    return None;
-                }
-                let dc = CreateCompatibleDC(target);
-                if dc.is_null() {
-                    return None;
-                }
-                let bitmap = CreateCompatibleBitmap(target, width, height);
-                if bitmap.is_null() {
-                    DeleteDC(dc);
-                    return None;
-                }
-                let previous = SelectObject(dc, bitmap);
-                if previous.is_null() || previous as isize == -1 {
-                    DeleteObject(bitmap);
-                    DeleteDC(dc);
-                    return None;
-                }
-                Some(Self {
-                    dc,
-                    bitmap,
-                    previous,
-                })
-            }
-        }
-    }
-    impl Drop for Frame {
-        fn drop(&mut self) {
-            // SAFETY: Only this frame owns the DC/bitmap and previous selection.
-            unsafe {
-                SelectObject(self.dc, self.previous);
-                DeleteObject(self.bitmap);
-                DeleteDC(self.dc);
-            }
-        }
-    }
-
     /// Paint only this owner-drawn STATIC, ideally at least 696 × 350 DIP.
     /// `snapshot=None` suppresses stale timeline curves. No collection occurs here.
     ///
@@ -1017,17 +966,7 @@ mod painting {
                 };
                 if paint(
                     &buffered, dpi, font, heading, palette, kind, snapshot, timeline,
-                ) && BitBlt(
-                    item.hDC,
-                    item.rcItem.left,
-                    item.rcItem.top,
-                    width,
-                    height,
-                    frame.dc,
-                    0,
-                    0,
-                    SRCCOPY,
-                ) != 0
+                ) && frame.present(item.hDC, item.rcItem.left, item.rcItem.top)
                 {
                     return;
                 }

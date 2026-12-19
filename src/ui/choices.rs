@@ -511,7 +511,7 @@ unsafe fn draw(hwnd: HWND, dc: HDC, data: &Choices, appearance: Appearance) {
             && GetFocus() == hwnd
             && SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS as isize == 0;
         let hovered = data.hovered.get();
-        for index in 0..count {
+        for (index, label) in data.labels.iter().enumerate() {
             let Some(mut rect) = native_item_rect(hwnd, index)
                 .and_then(|item| surface_rect(item, track, appearance.dpi))
             else {
@@ -537,7 +537,6 @@ unsafe fn draw(hwnd: HWND, dc: HDC, data: &Choices, appearance: Appearance) {
             SetTextColor(dc, c.ink);
             let mut text = label_rect(rect, appearance.dpi);
             if text.right > text.left {
-                let label = &data.labels[index];
                 DrawTextW(
                     dc,
                     label.as_ptr(),

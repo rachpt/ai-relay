@@ -24,7 +24,7 @@ fn error(operation: &'static str, error: io::Error) -> ConfigError {
 }
 
 #[cfg(windows)]
-fn regular_file(path: &Path) -> Result<bool, ConfigError> {
+pub(super) fn regular_file(path: &Path) -> Result<bool, ConfigError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             #[cfg(windows)]
@@ -83,6 +83,36 @@ impl Drop for Temporary {
     }
 }
 
+#[cfg(windows)]
+fn write_temporary(parent: &Path, bytes: &[u8]) -> Result<Temporary, ConfigError> {
+    let (temporary, mut file) = Temporary::create(parent)?;
+    file.write_all(bytes)
+        .map_err(|e| error("write temporary file", e))?;
+    file.sync_all()
+        .map_err(|e| error("sync temporary file", e))?;
+    Ok(temporary)
+}
+
+/// A replaceable, application-owned preference, never a configuration or backup.
+#[cfg(windows)]
+pub(super) fn save_preference(
+    path: &Path,
+    bytes: &[u8],
+    existing: bool,
+) -> Result<(), ConfigError> {
+    if !path.is_absolute() {
+        return Err(ConfigError::AbsolutePathRequired);
+    }
+    if regular_file(path)? != existing {
+        return Err(ConfigError::ExternalModification);
+    }
+    let temporary = write_temporary(
+        path.parent().ok_or(ConfigError::AbsolutePathRequired)?,
+        bytes,
+    )?;
+    move_file(&temporary.path, path, existing).map_err(|e| error("publish preference", e))
+}
+
 /// Atomically saves a validated config without creating parent directories.
 /// Existing valid files get a recent backup at `<filename>.bak` (an application-owned
 /// slot, replaceable without another prompt). Non-regular/reparse backup slots are
@@ -123,12 +153,7 @@ fn save_inner(
     if existing && !restoring {
         load_config(path)?;
     }
-    let (temporary, mut file) = Temporary::create(parent)?;
-    file.write_all(text.as_bytes())
-        .map_err(|e| error("write temporary file", e))?;
-    file.sync_all()
-        .map_err(|e| error("sync temporary file", e))?;
-    drop(file);
+    let temporary = write_temporary(parent, text.as_bytes())?;
     if !existing {
         return move_file(&temporary.path, path, false)
             .map(|()| None)

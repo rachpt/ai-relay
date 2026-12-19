@@ -251,6 +251,7 @@ public static class Native {
 }
 '@
 Add-Type -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll,Accessibility.dll -TypeDefinition ($declarations[0].Groups[1].Value + "`n" + $extra)
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 $layout = [TitleMenuSmoke.Native]::Validate()
 $historyLayout = [UiRegression.Native]::ValidateHistoryGeometry()
 $tokens=$null; $parseErrors=$null
@@ -566,7 +567,11 @@ finally {
             Identity
             if($window -eq [IntPtr]::Zero) { $window=[TitleMenuSmoke.Native]::FindMain([uint32]$ownedPid) }
             [TitleMenuSmoke.Native]::Post($window,[uint32]$ownedPid,0x111,1002,0)
-            $normalExit=$child.WaitForExit(7000); Record 'owned command 1002 exit' $normalExit
+            $remaining=[Math]::Max(0,[Math]::Min(7000,[int]($BudgetSeconds*1000-$clock.ElapsedMilliseconds)))
+            $exited=[SmokeExit]::WaitForExit($child,$window,$remaining,{ Identity })
+            $normalExit=$exited -and $child.ExitCode -eq 0
+            if($exited) { Record 'owned command 1002 exit code' $child.ExitCode }
+            Record 'owned command 1002 exit' $normalExit
         } catch { Record 'exit limitation (no kill/foreign input)' $_.Exception.GetBaseException().Message }
     }
     if(-not $normalExit -and -not $failure) { $failure='Owned normal exit was not confirmed' }

@@ -131,6 +131,7 @@ public static class DarkMenuSmoke {
 }
 '@
 Add-Type -TypeDefinition $source -ReferencedAssemblies System.dll,System.Core.dll,System.Drawing.dll
+Add-Type -LiteralPath (Join-Path $PSScriptRoot 'SmokeExit.cs')
 [DarkMenuSmoke]::Validate()
 $tokens=$null; $errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile($PSCommandPath,[ref]$tokens,[ref]$errors)
@@ -308,7 +309,7 @@ finally {
             }
             [DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x1F,0,0)
             [DarkMenuSmoke]::Post($window,[uint32]$ownedPid,0x111,1002,0)
-            if(-not $child.WaitForExit(15000)) { throw 'Exit deadline' }
+            if(-not [SmokeExit]::WaitForExit($child,$window,15000,{ Guard -Cleanup })) { throw 'Exit deadline' }
         } catch { Write-Warning 'Normal cleanup unavailable; process and fixture retained, not killed' }
     }
     if ($oldDpi -ne [IntPtr]::Zero) { [DarkMenuSmoke]::Dpi($oldDpi) | Out-Null }

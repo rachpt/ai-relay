@@ -4,7 +4,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
 };
 
-use super::types::{Event, LogResponse};
+use super::types::{Event, EventKind, LogResponse};
 
 // 锁内只有有界内存操作，不等待消费者；溢出通知与计数独立于队列，不能被后续
 // 结果挤掉。先通知缺口，再读取保留的结果。
@@ -35,10 +35,19 @@ impl<T> ResultQueue<T> {
         }
     }
     pub(crate) fn publish(&self, value: T) {
+        self.publish_preserving(value, |_| false);
+    }
+    fn publish_preserving(&self, value: T, preserve: impl Fn(&T) -> bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.entries.len() == 8 {
-            state.entries.pop_front();
             state.dropped = state.dropped.saturating_add(1);
+            if let Some(index) = state.entries.iter().position(|entry| !preserve(entry)) {
+                state.entries.remove(index);
+            } else if preserve(&value) {
+                state.entries.pop_front();
+            } else {
+                return;
+            }
         }
         state.entries.push_back(value);
     }
@@ -66,15 +75,21 @@ pub(crate) fn overflow_message(count: u64) -> String {
 }
 pub(crate) fn event_overflow(latest: &Event, count: u64) -> Event {
     Event {
+        kind: EventKind::Overflow,
         config: None,
         directory: latest.directory.clone(),
         directory_locked: latest.directory_locked,
+        config_valid: latest.config_valid,
+        lan_remembered: false,
         running: latest.running,
         message: overflow_message(count),
     }
 }
 pub(crate) fn publish(sender: &ResultQueue<Event>, event: Event, _exit: &AtomicBool) {
-    sender.publish(event);
+    // GUI 同时只有一个设置操作。IPC 进度及普通结果不能挤掉其终态或已提交的快照。
+    sender.publish_preserving(event, |e| {
+        matches!(e.kind, EventKind::Settings | EventKind::ConfigFile) || e.config.is_some()
+    });
 }
 pub(crate) fn publish_log(
     sender: &ResultQueue<LogResponse>,

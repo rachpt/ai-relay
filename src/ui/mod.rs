@@ -5,6 +5,7 @@ mod choices;
 mod control_theme;
 mod date_picker;
 mod files;
+mod frame;
 mod history;
 mod history_chart;
 mod input_frame;
@@ -221,13 +222,16 @@ struct State {
     logs: logs::Logs,
     history: history::History,
     controller: Controller,
+    exit_prompt: bool,
+    exit_after_settings: Option<Instant>,
     exiting: Option<Instant>,
     dpi: u32,
     page_initialized: bool,
     page_geometry: [bool; 4],
     page_positioned: [bool; 4],
     pages_prelaid: bool,
-    layout_size: (i32, i32, u32, i32),
+    layout_size: (i32, i32, u32),
+    page_widths: [i32; 4],
     taskbar_created: u32,
     tray_present: bool,
     close_notice_shown: bool,
@@ -276,6 +280,19 @@ impl State {
         }
     }
 
+    fn settings_pending(&self) -> bool {
+        self.logs.options_locked()
+            || self.logs.applying_options()
+            || self.settings.autostart_pending()
+            || self.history.policy_pending()
+    }
+
+    fn content_width(&self, page_width: i32) -> i32 {
+        // Round each margin exactly as in the final placement. Even a pixel
+        // can switch the network grid or the action buttons to another row.
+        (page_width - 2 * scale(24, self.dpi)).max(1)
+    }
+
     fn page_height(&self, height: i32, active: usize, page_width: i32) -> i32 {
         if active == 1 {
             self.history.page_height(self.dpi, height, page_width)
@@ -284,7 +301,7 @@ impl State {
         } else if active == 3 {
             height.max(
                 self.settings
-                    .document_bottom(self.dpi, (page_width - scale(48, self.dpi)).max(1))
+                    .document_bottom(self.dpi, self.content_width(page_width))
                     + scale(status_bar::HEIGHT + viewport::BOTTOM_PADDING, self.dpi),
             )
         } else {
@@ -304,9 +321,17 @@ impl State {
             return;
         }
         let active = self.tabs.active;
-        if (rect.right, rect.bottom, self.dpi)
-            != (self.layout_size.0, self.layout_size.1, self.layout_size.2)
-        {
+        let size = (rect.right, rect.bottom, self.dpi);
+        let resized = self.layout_size != size;
+        let focus = if active == 3 && (resized || !self.page_geometry[3]) {
+            self.viewport.visible_focus()
+        } else {
+            None
+        };
+        if resized {
+            self.layout_size = size;
+            self.page_geometry = [false; 4];
+            self.page_positioned = [false; 4];
             self.logs.cancel_resize();
             self.viewport
                 .layout(self.dpi, rect.right, rect.bottom, active);
@@ -320,11 +345,12 @@ impl State {
             page_height = fitted_height;
             page_width = self.viewport.prepare(self.dpi, page_height, active);
         }
-        let size = (rect.right, rect.bottom, self.dpi, page_width);
-        if size != self.layout_size {
-            self.layout_size = size;
-            self.page_geometry = [false; 4];
-            self.page_positioned = [false; 4];
+        // Scrollbars belong to the current document, not the header or the
+        // other pages. Keep each page's last layout at its own measured width.
+        if page_width != self.page_widths[active] {
+            self.page_widths[active] = page_width;
+            self.page_geometry[active] = false;
+            self.page_positioned[active] = false;
         }
         let session = active == 1 && self.history.session;
         if !force && !session && self.page_positioned[active] && self.page_geometry[active] {
@@ -334,7 +360,7 @@ impl State {
             return;
         }
         let margin = scale(24, self.dpi);
-        let width = (page_width - margin * 2).max(1);
+        let width = self.content_width(page_width);
         if !self.pages_prelaid {
             // Pay the first native-layout cost once, while the window is still
             // hidden. Every page then only needs one arrange pass on first show.
@@ -345,41 +371,12 @@ impl State {
             self.history.layout(self.dpi, page_width, heights[1]);
             self.logs.layout(self.dpi, page_width, heights[2]);
             self.settings.layout(self.dpi, width, heights[3]);
+            self.page_widths = [page_width; 4];
             self.page_geometry = [true; 4];
             self.page_positioned = [false; 4];
             self.pages_prelaid = true;
         }
-        self.tabs
-            .layout(self.dpi, page_width, scale(TAB_LEFT, self.dpi));
-        let header = scale(HEADER_HEIGHT, self.dpi);
-        let icon_size = scale(BRAND_ICON_SIZE, self.dpi);
-        // SAFETY: Fixed header children are outside the scrolling viewport.
-        unsafe {
-            MoveWindow(
-                self.menu_button,
-                scale(24, self.dpi),
-                0,
-                scale(32, self.dpi),
-                header,
-                1,
-            );
-            MoveWindow(
-                self.brand_icon,
-                scale(BRAND_LEFT, self.dpi),
-                (header - icon_size) / 2,
-                icon_size,
-                icon_size,
-                1,
-            );
-            MoveWindow(
-                self.brand_label,
-                scale(BRAND_TEXT_LEFT, self.dpi),
-                0,
-                scale(BRAND_TEXT_WIDTH, self.dpi),
-                header,
-                1,
-            );
-        }
+
         if session {
             // The session view reuses the settings usage editor. Lay out both
             // owners at document coordinates, then position the visible union once.
@@ -428,14 +425,41 @@ impl State {
         } else {
             self.viewport.refresh(self.dpi, page_height, active);
         }
-        status_bar::layout(self.status_label, self.dpi, rect.right, rect.bottom);
-        // WM_SIZE, category changes and first-show layouts all finish here, not
-        // only interactive resize completion. Never paint while State is borrowed.
-        viewport::redraw(hwnd);
+        if let Some(child) = focus {
+            viewport::reveal(child);
+        }
+        // arrange/refresh already invalidated the final viewport and its children.
+        // Only a change to the main client or DPI moves the fixed chrome.
+        if resized {
+            self.tabs
+                .layout(self.dpi, rect.right, scale(TAB_LEFT, self.dpi));
+            let header = scale(HEADER_HEIGHT, self.dpi);
+            let icon_size = scale(BRAND_ICON_SIZE, self.dpi);
+            let mut moves = MoveBatch::with_capacity(3);
+            moves.add(self.menu_button, margin, 0, scale(32, self.dpi), header);
+            moves.add(
+                self.brand_icon,
+                scale(BRAND_LEFT, self.dpi),
+                (header - icon_size) / 2,
+                icon_size,
+                icon_size,
+            );
+            moves.add(
+                self.brand_label,
+                scale(BRAND_TEXT_LEFT, self.dpi),
+                0,
+                scale(BRAND_TEXT_WIDTH, self.dpi),
+                header,
+            );
+            moves.commit();
+            status_bar::layout(self.status_label, self.dpi, rect.right, rect.bottom);
+            viewport::redraw(hwnd);
+        }
     }
 
     fn repaint_all(&mut self, hwnd: HWND) {
         self.layout(hwnd, true);
+        viewport::redraw(hwnd);
     }
 
     fn show_page(&mut self, index: usize) {
@@ -492,7 +516,10 @@ impl State {
     }
 
     fn update_dpi(&mut self, hwnd: HWND, dpi: u32) -> Result<(), String> {
+        // Acquire both fonts before handing either to a control. A failed second
+        // allocation must not leave a borrowed font pointing at a dropped handle.
         let font = Font::new(dpi)?;
+        let heading = Font::heading(dpi)?;
         for label in &self.labels {
             // SAFETY: STATIC controls accept WM_SETFONT and do not call our parent
             // procedure for this message. Both the old and new fonts remain live.
@@ -503,7 +530,6 @@ impl State {
         self.overview.set_font(font.0);
         self.logs.set_font(font.0);
         self.history.set_font(font.0);
-        let heading = Font::heading(dpi)?;
         if let Some(label) = self.labels.first() {
             // SAFETY: Live STATIC; both fonts remain alive until replacement completes.
             unsafe { SendMessageW(*label, WM_SETFONT, heading.0 as WPARAM, 0) };
@@ -578,13 +604,16 @@ pub(crate) fn run(
         history: history::History::default(),
         controller: Controller::spawn(options, ipc, signals.clone())?,
         signals,
+        exit_prompt: false,
+        exit_after_settings: None,
         exiting: None,
         dpi,
         page_initialized: false,
         page_geometry: [false; 4],
         page_positioned: [false; 4],
         pages_prelaid: false,
-        layout_size: (0, 0, 0, 0),
+        layout_size: (0, 0, 0),
+        page_widths: [0; 4],
         taskbar_created,
         tray_present: false,
         close_notice_shown: false,
@@ -1106,6 +1135,83 @@ unsafe fn dispatch_title_menu(hwnd: HWND, state: *mut State, action: title_menu:
     }
 }
 
+unsafe fn request_gui_exit(
+    hwnd: HWND,
+    state: *mut State,
+    confirm: impl FnOnce(HWND, &str) -> bool,
+) {
+    // SAFETY: Called on the UI thread with the boxed State owned by run(). No borrow
+    // crosses the modal loop, which can receive IPC quit or session termination.
+    unsafe {
+        if (*state).exiting.is_some() || (*state).exit_prompt {
+            return;
+        }
+        (*state).settings.hide_secrets();
+        // 已提交的保存不能靠退出取消。等实际回执更新基线后再判断还有哪些草稿。
+        let pending = (*state).settings_pending();
+        let now = Instant::now();
+        if pending
+            && !(*state).controller.is_finished()
+            && (*state)
+                .exit_after_settings
+                .is_none_or(|deadline| now < deadline)
+        {
+            let wait = (*state).settings.exit_wait_secs();
+            (*state)
+                .exit_after_settings
+                .get_or_insert(now + std::time::Duration::from_secs(wait));
+            settings::set_text((*state).status_label, "正在等待设置操作完成，随后退出……");
+            return;
+        }
+        (*state).exit_after_settings = None;
+        (*state).exit_prompt = true;
+        let accepted = if pending {
+            confirm(
+                hwnd,
+                "设置操作结果尚未确认，退出不能撤销已提交的写入，未保存的更改将丢失。仍要退出吗？",
+            )
+        } else {
+            !(*state).settings.has_unsaved_changes(&(*state).logs)
+                || confirm(
+                    hwnd,
+                    "设置或日志设置有未保存的更改。退出将丢弃这些更改，确定退出吗？",
+                )
+        };
+        (*state).exit_prompt = false;
+        if accepted && GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State == state {
+            begin_exit(hwnd, state);
+        }
+    }
+}
+
+unsafe fn begin_exit(hwnd: HWND, state: *mut State) {
+    // SAFETY: The owner thread has verified the window and State are still attached.
+    unsafe {
+        if (*state).exiting.is_some() {
+            return;
+        }
+        let wait = (*state).settings.exit_wait_secs().saturating_add(2);
+        (*state).exiting = Some(Instant::now() + std::time::Duration::from_secs(wait));
+        // Flush before request_exit: the controller rejects later sends. The timer
+        // waits at most two seconds for acknowledgement, never for disk I/O.
+        overview::flush(hwnd, state, true);
+        if (*state).preferences.needs_flush() {
+            (*state).preferences.exit_flush_deadline =
+                Some(Instant::now() + std::time::Duration::from_secs(2));
+        } else {
+            (*state).controller.request_exit();
+        }
+        (*state).settings.disable();
+        (*state).settings.sync_overview(&(*state).tabs);
+        settings::set_text(
+            (*state).status_label,
+            &format!(
+                "正在停止代理并退出（按已保存宽限期，最多等待 {wait} 秒；UI 安全上限 3600 秒）……"
+            ),
+        );
+    }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -1308,7 +1414,7 @@ unsafe extern "system" fn window_proc(
             }
             WM_CLOSE => {
                 (*state).settings.hide_secrets();
-                if (*state).exiting.is_some() {
+                if (*state).exiting.is_some() || (*state).exit_prompt {
                     return 0;
                 }
                 if !(*state).settings.close_to_tray() {
@@ -1359,34 +1465,23 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_COMMAND => {
+                if (*state).exit_prompt {
+                    return 0;
+                }
                 let command = (wparam & 0xffff) as u32;
                 if command == MENU_BUTTON {
                     PostMessageW(hwnd, OPEN_TITLE_MENU, 0, 0);
                     return 0;
                 }
-                if command == EXIT_COMMAND && (*state).exiting.is_none() {
-                    // Save before setting the controller's exit flag: send() rejects
-                    // commands after request_exit. The timer waits for acknowledgement,
-                    // bounded to two seconds, then begins ordinary graceful shutdown.
-                    overview::flush(hwnd, state, true);
-                    if (*state).preferences.needs_flush() {
-                        (*state).preferences.exit_flush_deadline =
-                            Some(Instant::now() + std::time::Duration::from_secs(2));
-                    } else {
-                        (*state).controller.request_exit();
-                    }
-                    let wait = (*state).settings.exit_wait_secs().saturating_add(2);
-                    (*state).exiting.get_or_insert_with(|| {
-                        Instant::now() + std::time::Duration::from_secs(wait)
+                if command == EXIT_COMMAND {
+                    request_gui_exit(hwnd, state, |owner, message| {
+                        if IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 {
+                            show_window(owner);
+                        }
+                        GetWindowLongPtrW(owner, GWLP_USERDATA) as *mut State == state
+                            && (*state).exiting.is_none()
+                            && settings::confirm(owner, message)
                     });
-                    (*state).settings.disable();
-                    (*state).settings.sync_overview(&(*state).tabs);
-                    settings::set_text(
-                        (*state).status_label,
-                        &format!(
-                            "正在停止代理并退出（按已保存宽限期，最多等待 {wait} 秒；UI 安全上限 3600 秒）……"
-                        ),
-                    );
                 } else if (*state).exiting.is_none() {
                     let command = match command {
                         tabs::START => settings::START,
@@ -1406,6 +1501,15 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_TIMER => {
+                // IPC quit was already acknowledged by the worker. Never make a script
+                // wait for an interactive prompt, even during a nested message loop.
+                let signals = Arc::clone(&(*state).signals);
+                if signals.quit.swap(false, Ordering::AcqRel) {
+                    begin_exit(hwnd, state);
+                }
+                if (*state).exit_prompt && (*state).exiting.is_none() {
+                    return 0;
+                }
                 settings::poll(hwnd, state);
                 overview::poll(hwnd, state);
                 if let Some(deadline) = (*state).preferences.exit_flush_deadline
@@ -1419,12 +1523,16 @@ unsafe extern "system" fn window_proc(
                 if let Some(policy) = (*state).history.take_applied_policy() {
                     (*state).settings.sync_history(policy);
                 }
-                let signals = Arc::clone(&(*state).signals);
-                if signals.show.swap(false, Ordering::AcqRel) {
-                    show_window(hwnd);
-                }
-                if signals.quit.swap(false, Ordering::AcqRel) {
+                if let Some(deadline) = (*state).exit_after_settings
+                    && (*state).exiting.is_none()
+                    && (!(*state).settings_pending()
+                        || (*state).controller.is_finished()
+                        || Instant::now() >= deadline)
+                {
                     PostMessageW(hwnd, WM_COMMAND, EXIT_COMMAND as usize, 0);
+                }
+                if signals.show.swap(false, Ordering::AcqRel) && (*state).exiting.is_none() {
+                    show_window(hwnd);
                 }
                 if let Some(deadline) = (*state).exiting
                     && ((*state).controller.is_finished() || Instant::now() >= deadline)

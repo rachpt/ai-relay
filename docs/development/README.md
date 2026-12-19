@@ -4,6 +4,11 @@
 
 - [当前状态与下一步](STATUS.md)
 - [批次记录模板](TEMPLATE.md)
+- [2026-12-19-03：提交前复核、恢复确认与草稿保护](2026-12-19-03-precommit-review.md)
+- [2026-12-19-02：实时日志切页导航防闪与紧凑设置](2026-12-19-02-navigation-compact-settings.md)
+- [2026-12-19-01：手动非回环监听记住确认与撤销](2026-12-19-01-manual-lan-consent.md)
+- [2026-12-18-02：退出草稿保护、历史报表加速与 Release 验证](2026-12-18-02-draft-history-release.md)
+- [2026-12-18-01：配置恢复与草稿保护、CONNECT 超时和用量修正](2026-12-18-01-config-tunnel-usage.md)
 - [2026-10-31-03：提交前UI复核与禁用时Key重掩码](2026-10-31-03-precommit-ui-review.md)
 - [2026-10-31-02：统计状态中文分段与窄屏自适应布局](2026-10-31-02-history-status-layout.md)
 - [2026-10-31-01：浅深滚动条、平滑图标与设置输入布局](2026-10-31-01-ui-input-scroll-polish.md)
